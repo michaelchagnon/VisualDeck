@@ -162,7 +162,8 @@ class MediaEditor:
                  self._playback_summary),
                 ('mask', "Mask", self._build_mask_controls, self._mask_summary),
                 ('warp', "Warp points", self._build_warp_controls, self._warp_summary),
-                ('effects', "Effects", self._build_effect_controls, self._effects_summary)):
+                ('effects', "Effects", self._build_effect_controls, self._effects_summary),
+                ('animation', "Animation", self._build_animation_controls, self._animation_summary)):
             if build is None:
                 continue
             self.sections[key] = _Section(self.panel, key, title, key in self.open_sections, build, summary,
@@ -238,6 +239,31 @@ class MediaEditor:
     def _effects_summary(self):
         import isf
         return ", ".join(isf.title(fx['name']) for fx in isf.layer_stack(self.current_pos))
+
+    def _animation_summary(self):
+        import animation
+        return animation.summary(self.current_pos.get('anim')) if self.current_pos.get('anim') else ""
+
+    # --- Animation (animation.py, animation_ui.py) --------------------------------------
+    _anim_playing = False
+
+    def _build_animation_controls(self, frame):
+        import animation_ui
+        presets = getattr(self.parent, 'anim_presets', None)
+        if not isinstance(presets, dict):
+            presets = {}
+        self.animation = animation_ui.AnimationControls(
+            self, frame, presets, on_presets_changed=getattr(self.parent, '_set_dirty_flag', None))
+
+    def layer_extent(self):
+        """Half the drawn width and height in display widths and heights (for a fly)."""
+        p = self.current_pos
+        w = self.media_width * abs(p.get('scale_x', 1.0))
+        h = self.media_height * abs(p.get('scale_y', 1.0))
+        if p.get('rotation', 0) % 180:
+            import math
+            w = h = math.hypot(w, h)
+        return [w / max(1, self.screen_width) / 2.0, h / max(1, self.screen_height) / 2.0]
 
     # --- section contents ----------------------------------------------------------
 
@@ -640,6 +666,14 @@ class MediaEditor:
     def _base_image(self, w, h):
         """The picture at the canvas size (kept while the size stays: moving it
         does not resize a 4K frame again)."""
+        if self._anim_playing:
+            # Preview of an animation: the size changes every frame; from a small copy, quickly.
+            small = getattr(self, '_anim_small', None)
+            if small is None or small[0] is not self.original_image:
+                src = self.original_image.copy()
+                src.thumbnail((1024, 1024))
+                self._anim_small = small = (self.original_image, src)
+            return small[1].resize((max(1, w), max(1, h)), Image.BILINEAR)
         cache = getattr(self, '_base_cache', None)
         if cache is None or cache[0] != (w, h) or cache[1] is not self.original_image:
             self._base_cache = cache = ((w, h), self.original_image,
@@ -1013,6 +1047,8 @@ class MediaEditor:
         self._trigger_realtime_callback()
 
     def _on_mouse_down(self, event):
+        if self._anim_playing and getattr(self, 'animation', None) is not None:
+            self.animation.stop_preview()         # the picture back where it is set, then drag it
         self.drag_start_pos = self.current_pos.copy()
         self.drag_start_handles = self._get_handle_positions()
         self.drag_start_mouse = (event.x, event.y)
@@ -1165,10 +1201,15 @@ class MediaEditor:
     def _save_and_close(self):
         if hasattr(self, 'in_var') and self._on_trim_change() is False:
             return                                    # an In/Out typed but not valid: say so, stay open
+        if getattr(self, 'animation', None) is not None:
+            self.animation.stop_preview()
+            self.animation._changed()                 # a number typed but not yet entered
         if self.callback: self.callback(self.media_path, self.current_pos)
         self.window.destroy()
 
     def _cancel_and_close(self):
+        if getattr(self, 'animation', None) is not None:
+            self.animation.stop_preview()
         if self.realtime_callback: self.realtime_callback(self.original_pos)
         self.window.destroy()
 

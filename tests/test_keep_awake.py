@@ -41,5 +41,5 @@ def test_state_names():
 def test_the_app_holds_the_request_for_its_whole_run():
     import app
     src = inspect.getsource(app.main)
-    assert src.index("keep_awake.hold()") < src.index("ControlInterface(media_manager)")
+    assert src.index("keep_awake.hold()") < src.index("ControlInterface(media_manager, started_at_sign_in")
     assert "keep_awake.release()" in src.split("finally:", 1)[1]

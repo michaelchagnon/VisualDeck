@@ -1,0 +1,11 @@
+{
+  "id": "org.visualdeck.decklink",
+  "name": "Blackmagic DeckLink",
+  "version": "1.0.0",
+  "api": "1.0",
+  "entry": "decklink",
+  "description": "A display's picture played out of a Blackmagic Design DeckLink or UltraStudio card's SDI/HDMI output (Window › Video Outputs), locked to the card's reference input when one is connected. Needs Blackmagic Desktop Video (the card's driver). DeckLink input works without this plugin, through the card's Windows capture driver: Insert › Add Live Source › Find Devices.",
+  "author": "The VisualDeck Project",
+  "license": "MPL-2.0 (includes interface identifiers from the DeckLink SDK under Blackmagic Design's license, see decklink/sdk_ids.py)",
+  "platforms": ["win32"]
+}

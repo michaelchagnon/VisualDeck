@@ -67,3 +67,31 @@ Simulates GUI on display 0 and output on display 1 with one 1080p clip, with and
 - Settings, effects, presets, autosaves and logs stay in `%USERPROFILE%\.visualdeck`, shared with the development version.
 
 **Release builds.** The installer is made from `dist\VisualDeck` with `makensis /DVERSION=<version> /DDIST=<folder> /DOUT=<setup.exe> tools/windows/installer.nsi` (NSIS 3, on Windows or Linux). A release must ship the LGPL FFmpeg, which the build's self-test checks (`ffmpeg` line: "distribution is LGPL"); the PyAV wheel's own FFmpeg includes the GPL x264 and x265 encoders. The zip also runs without installing: unpack it anywhere and start `VisualDeck.exe`.
+
+## Packaging (Linux build)
+
+`tools/linux/build_linux.sh` (Python 3.12 as `python3.12`, or `PYTHON=...`) makes its own
+environment in `build/linux-venv`, builds one folder with PyInstaller
+(`tools/linux/VisualDeck-linux.spec`), runs `visualdeck --self-test` (under `xvfb-run` when
+there is no display) and packs `dist/VisualDeck-<version>-linux-x86_64.tar.gz`. Unpack it
+anywhere and run `VisualDeck/visualdeck`.
+
+With `--appimagetool /path/to/appimagetool-x86_64.AppImage` it also makes
+`dist/VisualDeck-<version>-x86_64.AppImage` (an AppDir with `AppRun`,
+`tools/linux/visualdeck.desktop` and the icon). appimagetool is not downloaded by the
+script: get it from the AppImage project (github.com/AppImage/appimagetool) on the
+computer that builds.
+
+Built and checked here on 2026-11-28 (Ubuntu 24.04 container, Xvfb, Mesa llvmpipe): the
+self-test passed every check (the MIDI check notes that a container has no ALSA MIDI
+system), and the unpacked build played a generator show in Performance Mode and closed on
+SIGTERM. The AppImage step has not been run here (running a downloaded appimagetool was not
+allowed in this session). The PyAV wheel's FFmpeg includes x264 and x265 (GPL): the
+self-test says "distribution is GPL"; see `docs/LICENSING_AND_EDITIONS.md` before
+distributing a Linux build (the Windows build swaps in an LGPL FFmpeg; Linux has no such
+swap yet).
+
+## macOS
+
+Not working yet: see `tools/macos/README.md` (the output window must move to its own
+process first; a Mac and an Apple Developer ID are needed).

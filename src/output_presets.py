@@ -2,8 +2,9 @@
 """Output presets: named output setups kept on this computer.
 
 A preset holds what the output controls set: the output (one display, or
-Multiple Displays with each layer's display), and each display's corner pin,
-edge blend and mesh warp. It also records the displays it was made with (their sizes,
+Multiple Displays with each layer's display and the other displays a layer is
+also on), the span or slices, and each display's corner pin, edge blend, mesh
+warp, mask picture and surfaces. It also records the displays it was made with (their sizes,
 in order), so applying it to a different set of displays warns first.
 
 Presets are a machine setting, like Preferences: ~/.visualdeck/
@@ -22,6 +23,7 @@ import os
 
 import edge_blend
 import mesh_warp
+import output_mask
 import span as span_mod
 import output_warp
 from project_io import atomic_write_json
@@ -49,15 +51,19 @@ def _display_index(v):
     return i if 0 <= i <= 63 else None
 
 
-def capture(mode, layer_screens, warps, blends, monitors, meshes=None, span=None):
+def capture(mode, layer_screens, warps, blends, monitors, meshes=None, span=None, masks=None,
+            extra_screens=None, surfaces=None):
     """A preset from the app's current output state. `monitors` are objects
     with width and height (screeninfo monitors)."""
     return clean({
         "mode": mode,
         "layer_screens": dict(layer_screens or {}),
+        "extra_screens": dict(extra_screens or {}),
         "warps": dict(warps or {}),
         "blends": dict(blends or {}),
         "meshes": dict(meshes or {}),
+        "masks": dict(masks or {}),
+        "surfaces": dict(surfaces or {}),
         "span": span,
         "displays": [[int(m.width), int(m.height)] for m in monitors or []],
     })
@@ -90,6 +96,26 @@ def clean(raw):
         cm = mesh_warp.clean(m) if _display_index(disp) is not None else None
         if cm is not None:
             meshes[str(_display_index(disp))] = mesh_warp.as_dict(cm)
+    masks = {}
+    for disp, m in (raw.get("masks") or {}).items() if isinstance(raw.get("masks"), dict) else ():
+        cm = output_mask.clean(m) if _display_index(disp) is not None else None
+        if cm is not None:
+            masks[str(_display_index(disp))] = cm
+    extra = {}
+    for row, scr in (raw.get("extra_screens") or {}).items() if isinstance(raw.get("extra_screens"), dict) else ():
+        r = _display_index(row)
+        got = [s for s in (_display_index(v) for v in (scr if isinstance(scr, list) else [])) if s is not None]
+        if r is not None and got:
+            extra[str(r)] = sorted(set(got))
+    surfaces = {}
+    try:
+        import output_surfaces
+        for disp, sl in (raw.get("surfaces") or {}).items() if isinstance(raw.get("surfaces"), dict) else ():
+            cs = output_surfaces.clean(sl) if _display_index(disp) is not None else None
+            if cs:
+                surfaces[str(_display_index(disp))] = cs
+    except ImportError:          # pragma: no cover - the module comes with the app
+        pass
     displays = []
     for d in raw.get("displays") or [] if isinstance(raw.get("displays"), list) else []:
         try:
@@ -101,8 +127,9 @@ def clean(raw):
     sp = span_mod.clean(raw.get("span"))
     if mode == "Span" and sp is None:
         mode = "None"                                  # a span preset without its span: no output
-    return {"mode": mode, "layer_screens": layer_screens, "warps": warps, "blends": blends, "meshes": meshes,
-            "span": sp, "displays": displays}
+    return {"mode": mode, "layer_screens": layer_screens, "extra_screens": extra, "warps": warps,
+            "blends": blends, "meshes": meshes, "masks": masks, "surfaces": surfaces, "span": sp,
+            "displays": displays}
 
 
 def used_displays(preset):
@@ -115,6 +142,10 @@ def used_displays(preset):
     used.update(int(k) for k in preset["warps"])
     used.update(int(k) for k in preset["blends"])
     used.update(int(k) for k in preset.get("meshes", {}))
+    used.update(int(k) for k in preset.get("masks", {}))
+    used.update(int(k) for k in preset.get("surfaces", {}))
+    if preset["mode"] == "Multiple":
+        used.update(s for v in preset.get("extra_screens", {}).values() for s in v)
     if preset.get("span"):
         used.update(preset["span"]["displays"])
     return used
@@ -156,6 +187,10 @@ def summary(preset):
         parts.append("blend on " + ", ".join(sorted(preset["blends"], key=int)))
     if preset.get("meshes"):
         parts.append("mesh on " + ", ".join(sorted(preset["meshes"], key=int)))
+    if preset.get("masks"):
+        parts.append("mask on " + ", ".join(sorted(preset["masks"], key=int)))
+    if preset.get("surfaces"):
+        parts.append("surfaces on " + ", ".join(sorted(preset["surfaces"], key=int)))
     return " · ".join(parts)
 
 

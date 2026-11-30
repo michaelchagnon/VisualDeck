@@ -5,6 +5,12 @@
 import os
 import sys
 
+# Linux and macOS: SDL (pygame) would turn SIGTERM and SIGINT into a quit event that
+# nothing reads, so a shutdown or `kill` waited for the kill timeout. VisualDeck handles
+# SIGTERM and SIGHUP itself (ControlInterface._install_signal_handlers); this keeps SDL's
+# handlers out. It must be set before SDL starts.
+os.environ.setdefault("SDL_NO_SIGNAL_HANDLERS", "1")
+
 # Modes for the Windows build, which has no Python to run scripts with, before
 # the app's heavy imports: Find Best Setting For Me starts the program with
 # --benchmark <mode> (benchmark.py), and the build is checked with
@@ -160,7 +166,11 @@ def main():
         
         # The RenderEngine and all project/media state are handled
         # within the ControlInterface.
-        ControlInterface(media_manager)
+        import autostart
+        at_sign_in = autostart.FLAG in sys.argv[1:]
+        if at_sign_in:
+            log.info("Started at sign-in (--autostart): start-up asks nothing")
+        ControlInterface(media_manager, started_at_sign_in=at_sign_in)
         
         log.info("Application shutting down normally.")
         logging_setup.mark_clean_exit()

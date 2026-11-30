@@ -1,0 +1,10 @@
+{
+  "id": "org.visualdeck.pjlink",
+  "name": "PJLink projector control",
+  "version": "1.0.0",
+  "api": "1.0",
+  "entry": "pjlink",
+  "description": "Turn projectors on and off, close and open their shutter (A/V mute) and choose their input over the network with PJLink, from a cue (Cue Settings › Actions) or from Window › Plugin Tools › Projectors.",
+  "author": "The VisualDeck Project",
+  "license": "MPL-2.0"
+}

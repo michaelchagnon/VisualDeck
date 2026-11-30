@@ -5,16 +5,22 @@ color, a point). Used by the position editor (a layer's effect) and by
 Window > Output Effects (a display's effect).
 
 The value is what is saved: None, or {'name': file name, 'inputs': {NAME:
-value}}. Every change is reported to on_change with a new dict (callers keep
-the old one for Cancel).
+value}, 'follow': inputs that follow the sound or the beat (modulation.py;
+only when there are some)}. Every change is reported to on_change with a new
+dict (callers keep the old one for Cancel).
 """
+import copy
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, simpledialog, ttk
 
+import effect_presets
 import isf
+import modulation
 import ui_theme as T
 
 NONE = 'None'
+STEADY = 'Steady'
+FOLLOW_LABELS = {STEADY: None, **{modulation.SOURCE_LABELS[k]: k for k in modulation.SOURCES}}
 
 
 class EffectControls:
@@ -49,22 +55,33 @@ class EffectControls:
         self.box.bind('<<ComboboxSelected>>', lambda e: self.choose())
         self.inputs_frame = tk.Frame(self.frame, bg=self.bg)
         self.inputs_frame.pack(fill='x')
+        self.follow_frame = tk.Frame(self.frame, bg=self.bg)     # Follow sound or beat
+        self.follow_frame.pack(fill='x')
         self.note = tk.Label(self.frame, fg=T.MUTED, bg=self.bg, font=T.font(9), wraplength=wraplength,
                              justify='center')
         self.note.pack()
         self.effect = None          # the parsed effect (isf.parse) whose controls are shown
         self.values = {}
+        self.follow = {}            # {NAME: {'source', 'depth'}} (modulation.py)
+        self._follow_open = False
         self._missing = saved if saved and saved['name'] not in self.effects else None
-        self.show(saved['name'] if saved else None, saved['inputs'] if saved else {})
+        self.show(saved['name'] if saved else None, saved['inputs'] if saved else {},
+                  (saved or {}).get('follow'))
 
     # --- value ------------------------------------------------------------------
 
     def value(self):
         if self._missing is not None:            # kept as it was until another effect is chosen
-            return {'name': self._missing['name'], 'inputs': dict(self._missing['inputs'])}
+            out = {'name': self._missing['name'], 'inputs': dict(self._missing['inputs'])}
+            if self._missing.get('follow'):
+                out['follow'] = {k: dict(v) for k, v in self._missing['follow'].items()}
+            return out
         if self.effect is None:
             return None
-        return {'name': self.effect['name'], 'inputs': dict(self.values)}
+        out = {'name': self.effect['name'], 'inputs': dict(self.values)}
+        if self.follow:
+            out['follow'] = {k: dict(v) for k, v in self.follow.items()}
+        return out
 
     def choose(self):
         """The list's choice: that effect with its default values."""
@@ -74,6 +91,15 @@ class EffectControls:
 
     def set_value(self, key, value):
         self.values[key] = value
+        self._changed()
+
+    def set_follow(self, key, source, depth):
+        """Input `key` follows `source` (modulation.SOURCES) by `depth`, or nothing (None)."""
+        spec = modulation.clean_one({'source': source, 'depth': depth}) if source else None
+        if spec is None or spec['depth'] == 0.0:
+            self.follow.pop(key, None)
+        else:
+            self.follow[key] = spec
         self._changed()
 
     def _changed(self):
@@ -113,10 +139,13 @@ class EffectControls:
         return (desc + "\n" if desc else '') + ("Shown on the output (not in this preview)" if self.preview_hint
                                                  else "Shown on the output and in the output preview")
 
-    def show(self, name, values):
-        """Controls for effect `name` with saved `values` (missing ones: the defaults)."""
-        for w in self.inputs_frame.winfo_children():
-            w.destroy()
+    def show(self, name, values, follow=None):
+        """Controls for effect `name` with saved `values` (missing ones: the defaults) and
+        `follow` (modulation.clean_follow)."""
+        for frame in (self.inputs_frame, self.follow_frame):
+            for w in frame.winfo_children():
+                w.destroy()
+        self.follow_rows = {}
         self.effect, error = None, None
         if name is not None:
             try:
@@ -128,6 +157,11 @@ class EffectControls:
             v = isf.clean_value(inp, values.get(inp['NAME'], inp['DEFAULT']))
             self.values[inp['NAME']] = v
             self._control(inp, v)
+        known = {inp['NAME'] for inp in self.followable()}
+        self.follow = {k: v for k, v in modulation.clean_follow(follow).items() if k in known}
+        self._follow_open = bool(self.follow)
+        if known:
+            self._follow_section()
         self.note.config(text=self.note_text(name, error))
         if self.on_layout is not None:
             self.on_layout()
@@ -190,6 +224,78 @@ class EffectControls:
         ttk.Scale(row, from_=lo, to=hi, variable=var, command=changed).pack(side='left', fill='x', expand=True)
         shown.pack(side='left', padx=(3, 0))
 
+    def followable(self):
+        """The inputs of the shown effect that can follow a signal (sliders, lists, on/off)."""
+        return [inp for inp in (self.effect or {}).get('inputs', []) if inp['TYPE'] in modulation.FOLLOW_TYPES]
+
+    def _follow_section(self):
+        """'Follow sound or beat': for each input, the signal it follows and by how much."""
+        bg = self.bg
+        box = tk.Frame(self.follow_frame, bg=bg)
+        box.pack(fill='x', pady=(4, 0))
+        rows = tk.Frame(box, bg=bg)
+        n = len(self.follow)
+
+        def toggle():
+            self._follow_open = not self._follow_open
+            head.config(text=head_text())
+            if self._follow_open:
+                rows.pack(fill='x')
+            else:
+                rows.pack_forget()
+            if self.on_layout is not None:
+                self.on_layout()
+
+        def head_text():
+            return (("▾ " if self._follow_open else "▸ ") + "Follow sound or beat"
+                    + (f" ({n})" if n and not self._follow_open else ""))
+        head = tk.Button(box, text=head_text(), command=toggle, relief='flat', bg=bg, fg=T.MUTED,
+                         activebackground=bg, activeforeground='white', font=T.font(9), anchor='w',
+                         padx=0, pady=0, bd=0, highlightthickness=0)
+        head.pack(fill='x')
+        self.follow_head = head
+        self.follow_toggle = toggle
+        for inp in self.followable():
+            self._follow_row(rows, inp)
+        if self._follow_open:
+            rows.pack(fill='x')
+
+    def _follow_row(self, parent, inp):
+        """The input's signal (Steady: none) and, under it when there is one, by how much."""
+        name = inp['NAME']
+        bg = self.bg
+        spec = self.follow.get(name)
+        row = tk.Frame(parent, bg=bg)
+        row.pack(fill='x', pady=1)
+        tk.Label(row, text=str(inp.get('LABEL') or name), fg=T.MUTED, bg=bg, width=9, anchor='w').pack(side='left')
+        src_var = tk.StringVar(value=modulation.SOURCE_LABELS[spec['source']] if spec else STEADY)
+        box = ttk.Combobox(row, textvariable=src_var, state='readonly', width=8, values=list(FOLLOW_LABELS))
+        box.pack(side='left')
+        depth_row = tk.Frame(parent, bg=bg)
+        tk.Label(depth_row, text="by", fg=T.MUTED, bg=bg, width=9, anchor='e').pack(side='left')
+        depth_var = tk.DoubleVar(value=spec['depth'] if spec else modulation.DEFAULT_DEPTH)
+        scale = ttk.Scale(depth_row, from_=-1.0, to=1.0, variable=depth_var)
+        scale.pack(side='left', fill='x', expand=True, padx=(4, 0))
+        shown = tk.Label(depth_row, text=_depth_text(depth_var.get()), fg='white', bg=bg, width=5, anchor='e')
+        shown.pack(side='left', padx=(3, 0))
+
+        def update(_e=None):
+            src = FOLLOW_LABELS.get(src_var.get())
+            d = round(depth_var.get(), 2)
+            shown.config(text=_depth_text(d))
+            if src:
+                depth_row.pack(fill='x', after=row)
+            else:
+                depth_row.pack_forget()
+            self.set_follow(name, src, d)
+            if self.on_layout is not None and _e is not None and not isinstance(_e, str):
+                self.on_layout()
+        box.bind('<<ComboboxSelected>>', update)
+        scale.config(command=update)
+        if spec:
+            depth_row.pack(fill='x', after=row)
+        self.follow_rows[name] = (src_var, depth_var, update)
+
     def _pick_color(self, name, swatch):
         from tkinter import colorchooser
         old = self.values.get(name, [1.0, 1.0, 1.0, 1.0])
@@ -199,6 +305,11 @@ class EffectControls:
         rgb = [round(c / 255.0, 4) for c in picked[0]]
         swatch.config(bg=_hex(rgb), activebackground=_hex(rgb))
         self.set_value(name, rgb + [old[3] if len(old) > 3 else 1.0])
+
+
+def _depth_text(d):
+    """Depth as a share of the input's range: '+50%'."""
+    return f"{d * 100:+.0f}%"
 
 
 def _fmt(v, whole, span):
@@ -214,10 +325,11 @@ def _hex(rgba):
 class EffectStack:
     """Several effects applied in order (at most isf.MAX_STACK): each with its
     controls under a small header (its number, move up, move down, remove),
-    and a list to add one more. The value is a list of saved effects."""
+    a list to add one more, and the presets of this computer (effect_presets.py:
+    Apply, Save as…, Delete). The value is a list of saved effects."""
 
     def __init__(self, parent, value, on_change, render_engine=None, bg=None, wraplength=200,
-                 on_layout=None, preview_hint=True, shown_text=None):
+                 on_layout=None, preview_hint=True, shown_text=None, presets_path=None, confirm_apply=None):
         self.on_change = on_change
         self.render_engine = render_engine
         self.on_layout = on_layout
@@ -236,10 +348,108 @@ class EffectStack:
                                    justify='center')
         self.items = []                       # EffectControls, in order
         self._values = isf.stack(value)
+        self.presets_path = presets_path      # None: ~/.visualdeck/effect_presets.json
+        self.confirm_apply = confirm_apply    # a sentence: Apply asks first (no Cancel in that window)
         self._rebuild()
+        self._build_presets()
 
     def value(self):
-        return [dict(v, inputs=dict(v['inputs'])) for v in self._values]
+        return copy.deepcopy(self._values)
+
+    # --- presets (effect_presets.py) ------------------------------------------------------
+    def _build_presets(self):
+        bg = self.bg
+        box = tk.Frame(self.frame, bg=bg)
+        box.pack(fill='x', pady=(8, 0))
+        tk.Label(box, text="Presets on this computer", fg=T.MUTED, bg=bg, font=T.font(9, 'bold'),
+                 anchor='w').pack(fill='x')
+        self.preset_var = tk.StringVar()
+        self.preset_box = ttk.Combobox(box, textvariable=self.preset_var, state='readonly', width=18)
+        self.preset_box.pack(pady=(2, 0))
+        self.preset_box.bind('<<ComboboxSelected>>', lambda e: self._show_preset())
+        row = tk.Frame(box, bg=bg)
+        row.pack(pady=(2, 0))
+        self.apply_button = ttk.Button(row, text="Apply", width=7, command=self.apply_preset)
+        self.apply_button.pack(side='left')
+        ttk.Button(row, text="Save as…", width=9, command=self.save_preset).pack(side='left', padx=(4, 0))
+        self.delete_button = ttk.Button(row, text="Delete", width=7, command=self.delete_preset)
+        self.delete_button.pack(side='left', padx=(4, 0))
+        self.preset_note = tk.Label(box, fg=T.MUTED, bg=bg, font=T.font(9), wraplength=self.wraplength,
+                                    justify='center')
+        self.preset_note.pack()
+        self._fill_presets()
+
+    def _load_presets(self):
+        presets, note, _ok = effect_presets.load(self.presets_path)
+        if note:
+            self.preset_note.config(text=note)
+        return presets
+
+    def _fill_presets(self, choose=None):
+        self._presets = self._load_presets()
+        names = sorted(self._presets, key=str.lower)
+        self.preset_box.config(values=names, state='readonly' if names else 'disabled')
+        if choose in names:
+            self.preset_var.set(choose)
+        elif self.preset_var.get() not in names:
+            self.preset_var.set(names[0] if names else "No presets yet")
+        state = 'normal' if names else 'disabled'
+        self.apply_button.config(state=state)
+        self.delete_button.config(state=state)
+        self._show_preset()
+
+    def _show_preset(self):
+        st = self._presets.get(self.preset_var.get())
+        if st:
+            self.preset_note.config(text=effect_presets.describe(st))
+        elif not self._presets:
+            self.preset_note.config(text="Save as… keeps these effects and their settings for any show.")
+
+    def apply_preset(self, name=None):
+        """The preset's effects in place of these (Cancel in the window still undoes it)."""
+        name = name or self.preset_var.get()
+        st = effect_presets.stack_of(self._presets, name)
+        if not st:
+            return False
+        if self.confirm_apply and not messagebox.askyesno(
+                "Effect preset", f"Apply \u201c{name}\u201d? {self.confirm_apply}", parent=self.frame):
+            return False
+        self._values = st
+        self._rebuild()
+        self._changed()
+        return True
+
+    def save_preset(self, name=None):
+        """Save these effects as a preset (asks for its name; asks before replacing one)."""
+        if not self._values:
+            self.preset_note.config(text="Add an effect first, then Save as….")
+            return None
+        if name is None:
+            name = simpledialog.askstring("Effect preset", "Name for these effects:", parent=self.frame,
+                                          initialvalue=self.preset_var.get() if self._presets else "")
+            if name is None:
+                return None
+        clean = effect_presets.clean_name(name)
+        if clean in self._presets and not messagebox.askyesno(
+                "Effect preset", f"Replace the preset “{clean}”?", parent=self.frame):
+            return None
+        saved, err = effect_presets.put(name, self.value(), self.presets_path)
+        if err:
+            self.preset_note.config(text=err)
+            return None
+        self._fill_presets(choose=saved)
+        return saved
+
+    def delete_preset(self, name=None):
+        name = name or self.preset_var.get()
+        if name not in self._presets:
+            return False
+        if not messagebox.askyesno("Effect preset", f"Delete the preset “{name}” from this computer?",
+                                   parent=self.frame):
+            return False
+        ok = effect_presets.remove(name, self.presets_path)
+        self._fill_presets()
+        return ok
 
     def _changed(self):
         self.on_change(self.value())

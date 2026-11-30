@@ -274,3 +274,108 @@ def test_every_builtin_effect_compiles_and_draws(fixtures, x_display):
     assert set(r) == set(isf.available()) and len(r) >= 9
     bad = {k: v for k, v in r.items() if v["error"] or v["lit"] < 2}
     assert not bad, bad
+
+
+def test_video_output_taps_copy_the_display(fixtures, x_display):
+    """Window › Video Outputs: the display's picture is copied out each frame, the
+    right way up, at its own size or scaled, and limited to its frames per second."""
+    r = run_gl_scenario("output_taps", fixtures, x_display)
+    assert r["full_shape"] == [1080, 1920, 4] and r["small_shape"] == [180, 320, 4], r
+    assert r["full_n"] >= 25 and r["small_n"] >= 25 and not r["other"], r   # one frame late: 29 of 30
+    assert close(r["full_top_left"], [0, 255, 0, 255], 8), r                  # green image at the top left
+    assert close(r["full_bottom_right"], [255, 0, 0, 255], 8), r              # red video elsewhere
+    assert close(r["small_top_left"], [0, 255, 0], 8) and close(r["small_center"], [255, 0, 0], 8), r
+    assert r["monotonic"] and r["states"] == 2 and r["after_removal"] == ["small"], r
+    assert 3 <= r["limited_n"] <= 6, r                                         # 5 fps for about a second
+    assert r["frame_lock"] in ("unavailable", "group", "locked"), r            # frame_lock.join on a real context
+
+
+def test_one_layer_on_two_displays_each_with_its_own_pin(fixtures, x_display):
+    r = run_gl_scenario("layer_on_two_displays", fixtures, x_display)
+    assert r["size"] == [1920, 1080], r
+    assert close(r["a"], [255, 0, 0], 8) and close(r["b_left"], [255, 0, 0], 8), r   # on both displays
+    assert r["b_right"] == [0, 0, 0], r                                               # display 1's own pin
+
+
+def test_a_window_made_again_keeps_the_core_context(fixtures, x_display):
+    """close_window quits SDL's video part, which forgets the context attributes; the next
+    window must ask for OpenGL 3.3 core again (it got the driver's default before)."""
+    r = run_gl_scenario("window_made_again", fixtures, x_display)
+    assert r["first"]["core"] and r["second"]["core"], r            # the context's profile mask
+    assert r["gl_info"] == r["second"]["version"], r                 # Output Health names this context
+    assert r["size"] == [800, 450] and close(r["center"], [255, 0, 0], 8), r
+
+
+def test_hap_textures_go_to_the_gpu(fixtures, x_display):
+    """Hap and Hap Alpha frames are uploaded as DXT textures (no decoding) and look the
+    same as FFmpeg's decode; Hap Q is left to FFmpeg. Four quarters: red, green / blue,
+    white at half alpha (over a green image)."""
+    if "hap_dxt1" not in fixtures:
+        pytest.skip("no ffmpeg program with the hap encoder: HAP clips not made")
+    r = run_gl_scenario("hap", fixtures, x_display)
+    if not r["s3tc"]:
+        pytest.skip("this OpenGL has no S3TC textures")
+    for key, fmt in (("hap_dxt1", "dxt1"), ("hap_alpha", "dxt5")):
+        assert r[key]["hap_gpu"] and r[key]["layout"] == ["dxt", fmt], r
+    assert not r["hap_q"]["hap_gpu"] and r["hap_q"]["layout"][0] == "rgba", r
+    for key in ("hap_dxt1", "hap_alpha", "hap_q"):
+        v = r[key]
+        assert close(v["tl"], [255, 0, 0], 4) and close(v["tr"], [0, 255, 0], 4), r
+        assert close(v["bl"], [0, 0, 255], 4), r
+        assert v["texture"]["width"] == 320 and v["texture"]["height"] == 180, r
+        assert close(v["preview_tl"], [255, 0, 0], 4), r
+    assert close(r["hap_dxt1"]["br"], [255, 255, 255], 4), r          # Hap: no alpha
+    assert close(r["hap_alpha"]["br"], [128, 255, 128], 4), r         # half white over green
+    assert close(r["hap_alpha"]["preview_br"], [128, 255, 128], 4), r
+
+
+def test_animated_layers_on_the_gpu(fixtures, x_display):
+    """Layers as the render thread animates them: a fly half way and at its end (drawn again,
+    not a cached still), a wipe half way, an exit drawn over a crossfade at full strength."""
+    r = run_gl_scenario("layer_animation", fixtures, x_display)
+    assert close(r["fly_mid"]["x270"], [255, 0, 0], 4) and r["fly_mid"]["x960"] == [0, 0, 0], r
+    assert close(r["fly_end"]["x960"], [255, 0, 0], 4) and r["fly_end"]["x270"] == [0, 0, 0], r
+    assert close(r["wipe_mid"]["x600"], [255, 0, 0], 4) and r["wipe_mid"]["x1300"] == [0, 0, 0], r
+    assert close(r["over"]["center"], [255, 0, 0], 4), r
+    assert close(r["over"]["corner"], [0, 128, 128], 4), r
+
+
+def test_wipe_push_iris_and_image_wipe_on_the_gpu(fixtures, x_display):
+    """Half way from a blue cue to a green one (the new cue's side first); an image wipe whose
+    picture is missing is a fade; a wipe from black works without an outgoing picture."""
+    r = run_gl_scenario("transition_styles", fixtures, x_display)
+    G, B = [0, 255, 0], [0, 0, 255]
+    w = r["wipe_left"]
+    assert close(w["left"], G, 4) and close(w["right"], B, 4) and close(w["center"], [0, 128, 128], 6), r
+    w = r["wipe_top"]
+    assert close(w["top"], G, 4) and close(w["bottom"], B, 4), r
+    w = r["push_right"]
+    assert close(w["right"], G, 4) and close(w["left"], B, 4), r
+    w = r["push_top"]
+    assert close(w["top"], G, 4) and close(w["center"], B, 4), r              # eased: 22 % in at 30 %
+    w = r["iris"]
+    assert close(w["center"], G, 4) and close(w["corner"], B, 4) and close(w["left"], B, 4), r
+    w = r["image"]
+    assert close(w["left"], G, 4) and close(w["right"], B, 4), r                # dark parts first
+    w = r["image_first_frame"]                  # its picture's texture made in this frame
+    assert close(w["left"], G, 4) and close(w["right"], B, 4), r
+    assert all(close(v, [0, 128, 128], 4) for v in r["image_missing"].values()), r
+    w = r["wipe_from_black"]
+    assert close(w["left"], G, 4) and w["right"] == [0, 0, 0], r
+
+
+def test_effect_inputs_follow_the_signals(fixtures, x_display):
+    """An input that follows a signal (modulation.py) moves from where its slider rests by
+    depth x signal x its range: Invert's amount at 0 following Bass by +100% inverts at
+    full bass; at 1 following by -50% half inverts; a list input steps; a display's effect too."""
+    r = run_gl_scenario("effect_follow", fixtures, x_display)
+    plain, inverted, half = [200, 100, 50], [55, 155, 205], [128, 128, 128]
+
+    def near(a, b, tol=3):
+        return all(abs(x - y) <= tol for x, y in zip(a, b))
+    assert near(r["up"]["0.0"], plain) and near(r["up"]["0.5"], half) and near(r["up"]["1.0"], inverted), r
+    assert near(r["down"]["0.0"], inverted) and near(r["down"]["1.0"], half), r
+    assert near(r["no_signals"], plain), r
+    assert r["mirror_beat_0"] == [[255, 0, 0], [255, 0, 0]] and r["mirror_beat_1"] == [[0, 0, 255], [0, 0, 255]], r
+    assert r["display_moving"]
+    assert near(r["display_bass_0"], plain) and near(r["display_bass_1"], inverted), r

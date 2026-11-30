@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VisualDeck
+Comment=Cue-based video playback for theater and live events
+Exec=visualdeck %F
+Icon=visualdeck
+Categories=AudioVideo;Video;Player;
+Terminal=false

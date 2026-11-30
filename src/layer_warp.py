@@ -90,7 +90,7 @@ def _maps_for(mesh, w, h):
     hx, hy = extent(mesh)
     out_w, out_h = int(np.ceil(2 * hx * w)) + 2, int(np.ceil(2 * hy * h)) + 2
     out_w, out_h = min(out_w, 4 * w + 2), min(out_h, 4 * h + 2)       # mesh_warp.LIMIT keeps it bounded
-    cols, rows, points = mesh
+    cols, rows, points = mesh[:3]
     # The layer's coordinates (0..1 of w x h, centered at 0.5) as fractions of the output box.
     ox, oy = (out_w - w) / 2.0, (out_h - h) / 2.0
     pts = tuple(((x * w + ox) / out_w, (y * h + oy) / out_h) for x, y in points)

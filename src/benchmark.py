@@ -74,6 +74,8 @@ def benchmark_opengl():
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+        if sys.platform == "darwin":          # macOS gives core profiles only as forward-compatible
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_FLAGS, pygame.GL_CONTEXT_FORWARD_COMPATIBLE_FLAG)
         os.environ['SDL_VIDEO_WINDOW_POS'] = "-1000,-1000"
         pygame.display.set_mode((100, 100), NOFRAME | DOUBLEBUF | OPENGL)
 

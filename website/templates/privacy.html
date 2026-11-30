@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="wrap page-top measure">
+  <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="/">Home</a></li><li aria-current="page">Privacy</li></ol></nav>
+  <h1>Privacy</h1>
+  <p class="lead">The VisualDeck app collects nothing about you or your shows. This website counts its visitors with Google Analytics.</p>
+
+  <h2 id="app">The VisualDeck app</h2>
+  <p>VisualDeck has no account, no telemetry and no update check. It does not send anything about you, your computer or your shows anywhere. It uses the network only for what you turn on yourself: OSC, the browser remote, Art-Net and sACN, and the network streams you add to a show.</p>
+  <p>Its settings, autosaves and logs stay on your computer, in the <code>.visualdeck</code> folder in your user folder. The logs record what VisualDeck did, the paths of your shows and media, and your computer's setup (the operating system and graphics card), so that you can attach them to a problem report if you choose to. VisualDeck never sends them.</p>
+
+  <h2 id="website">This website</h2>
+  <p>visualdeck.org uses Google Analytics 4 to count visits: which pages are read, which site or search brought you here, the kind of device and browser, the screen size, and your approximate location (city, region, country), which Google works out from your IP address. It tells repeat visits apart with two cookies, <code>_ga</code> and <code>_ga_&lt;ID&gt;</code>, which last two years. The numbers show which parts of the documentation people use and where they come from. The site shows no ads, and the VisualDeck project does not sell the data.</p>
+  <p>Google says it does not log or store the IP addresses of visitors in the EU, Switzerland and the UK: it uses them only to find the approximate location and then discards them (<a href="https://support.google.com/analytics/answer/12017362">Google Analytics: EU-focused data and privacy</a>). How Google handles the data is in <a href="https://policies.google.com/technologies/partner-sites">How Google uses information from sites or apps that use our services</a>.</p>
+  <p>To be left out, block cookies for this site in your browser, or install Google's <a href="https://tools.google.com/dlpage/gaoptout">Google Analytics Opt-out Browser Add-on</a>.</p>
+  <p>Nothing else on the site tracks you. The fonts and images are served from visualdeck.org itself. Like most web servers, the host (Bluehost) records each request in its access logs: the IP address, the page, the time and the browser.</p>
+
+  <h2 id="github">Downloads and GitHub</h2>
+  <p>The installer and the source code are on GitHub, so downloading VisualDeck or opening an issue there is covered by the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub General Privacy Statement</a>.</p>
+
+  <h2 id="contact">Questions</h2>
+  <p>Ask on <a href="{{ github }}/issues">GitHub</a>. This page was last changed on {{ privacy_date }}.</p>
+</div>
+{% endblock %}

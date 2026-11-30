@@ -5,8 +5,10 @@ The website is plain static HTML built by `build.py`:
     pip install -r website/requirements.txt
     python website/build.py --out website/_site
 
-Upload the contents of `website/_site` to the site's root (`public_html`). Nothing runs on the
-server: no PHP, no database, no cookies, no analytics.
+Upload the contents of `website/_site` to visualdeck.org's folder on the host
+(`public_html/visualdeck` on Bluehost). Nothing runs on the server: no PHP, no database. Every page
+loads the Google Analytics 4 tag (`GA_ID` in `build.py`, the same property as the 1.0b site), which
+sets cookies; set `GA_ID = None` to build without it.
 
 ## Where the content comes from
 

@@ -7,3 +7,10 @@ bench/results/*.tmp
 
 # website build output
 website/_site/
+
+# Professional license signing keys (tools/vd_license.py keygen): never in the repository
+*.vdkey
+
+# Linux build output (tools/linux/build_linux.sh)
+/build/
+/dist/

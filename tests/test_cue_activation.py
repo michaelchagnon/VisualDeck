@@ -28,9 +28,10 @@ class FakeTransitionThread:
     def __init__(self):
         self.started = []
 
-    def start_transition(self, *args, curve='linear'):
+    def start_transition(self, *args, curve='linear', style=None):
         self.started.append(args)
         self.curves = getattr(self, 'curves', []) + [curve]
+        self.styles = getattr(self, 'styles', []) + [style]
 
 
 @pytest.fixture

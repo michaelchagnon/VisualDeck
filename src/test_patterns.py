@@ -5,6 +5,10 @@
          as tall as the output (aspect ratio), corner marks, display label.
 - bars:  eight 75 % color bars over a 0-255 gray ramp (levels, banding).
 - white: full white (brightness and uniformity), small label.
+- surfaces: a grid in each surface's part of the picture (output_surfaces.py),
+         with its name, turned as the surface is, so each surface can be lined
+         up on its set piece; the rest dark gray. A display without surfaces
+         gets the plain grid.
 
 Patterns are written as PNG files and shown as ordinary still-image layers,
 so they take exactly the same path to the output as show content.
@@ -15,9 +19,9 @@ import os
 
 from PIL import Image, ImageDraw, ImageFont
 
-KINDS = ("grid", "bars", "white")
+KINDS = ("grid", "bars", "white", "surfaces")
 VERSION = 1   # bump when the drawing changes, so cached files are redrawn
-LABELS = {"grid": "Grid", "bars": "Color bars", "white": "White"}
+LABELS = {"grid": "Grid", "bars": "Color bars", "white": "White", "surfaces": "Grid per Surface"}
 BARS_75 = [(191, 191, 191), (191, 191, 0), (0, 191, 191), (0, 191, 0),
            (191, 0, 191), (191, 0, 0), (0, 0, 191), (0, 0, 0)]
 
@@ -40,10 +44,26 @@ def _label(draw, w, h, text, fill, y_frac=0.5, bg=None):
     draw.text((x - box[0], y - box[1]), text, fill=fill, font=font)
 
 
-def make(kind, width, height, label=""):
+def make(kind, width, height, label="", parts=None):
+    """The pattern as an image; `parts` for "surfaces": [(name, (x0, y0, x1, y1) in pixels,
+    degrees turned)]."""
     if kind not in KINDS:
         raise ValueError(f"unknown test pattern {kind!r}")
     w, h = int(width), int(height)
+    if kind == "surfaces":
+        if not parts:
+            return make("grid", w, h, label)
+        img = Image.new("RGB", (w, h), (40, 40, 40))
+        for name, (x0, y0, x1, y1), turned in parts:
+            pw, ph = max(2, int(round(x1 - x0))), max(2, int(round(y1 - y0)))
+            tile = make("grid", pw, ph, name).convert("RGBA")
+            if turned:
+                tile = tile.rotate(-turned, expand=True, resample=Image.BICUBIC)   # clockwise, y down
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            img.paste(tile, (int(round(cx - tile.width / 2)), int(round(cy - tile.height / 2))), tile)
+        _label(ImageDraw.Draw(img), w, h, f"VisualDeck surfaces  -  {label}  -  {w} x {h}" if label else
+               f"{w} x {h}", (200, 200, 200), y_frac=0.97, bg=(0, 0, 0))
+        return img
     text = f"VisualDeck test pattern  -  {label}  -  {w} x {h}" if label else f"{w} x {h}"
     if kind == "white":
         img = Image.new("RGB", (w, h), (255, 255, 255))
@@ -81,13 +101,15 @@ def make(kind, width, height, label=""):
     return img
 
 
-def ensure_file(kind, width, height, label, out_dir):
-    """Write the pattern (once per kind/size/label) and return its path."""
+def ensure_file(kind, width, height, label, out_dir, parts=None):
+    """Write the pattern (once per kind/size/label/parts) and return its path."""
+    import hashlib
     os.makedirs(out_dir, exist_ok=True)
     safe = "".join(ch if ch.isalnum() else "_" for ch in label)[:40]
-    path = os.path.join(out_dir, f"{kind}_{int(width)}x{int(height)}_{safe}_v{VERSION}.png")
+    tag = ("_" + hashlib.sha1(repr(parts).encode()).hexdigest()[:8]) if parts else ""
+    path = os.path.join(out_dir, f"{kind}_{int(width)}x{int(height)}_{safe}{tag}_v{VERSION}.png")
     if not os.path.exists(path):
         tmp = path + ".tmp.png"
-        make(kind, width, height, label).save(tmp)
+        make(kind, width, height, label, parts).save(tmp)
         os.replace(tmp, path)
     return path

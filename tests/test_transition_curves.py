@@ -54,7 +54,7 @@ def test_cue_settings_form_and_schema_keep_the_new_types():
     out = ci_mod.ControlInterface._cue_settings_from_form("Dip to Black", tchoices, "", "Wait for GO",
                                                          ["Wait for GO", "a", "b"], "5", "")
     assert out["transition"] == "Dip to Black"
-    assert ps.clean_cue_settings({"0": {"transition": "Smooth Fade"}, "1": {"transition": "Wipe"}}) == \
+    assert ps.clean_cue_settings({"0": {"transition": "Smooth Fade"}, "1": {"transition": "Star Wipe"}}) == \
         {"0": {"transition": "Smooth Fade"}}
 
 

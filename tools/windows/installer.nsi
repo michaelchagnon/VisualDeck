@@ -83,4 +83,6 @@ Section "Uninstall"
     RMDir /r "$INSTDIR"
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "Software\VisualDeck"
+  ; Preferences > Startup's entry (src/autostart.py)
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "VisualDeck"
 SectionEnd

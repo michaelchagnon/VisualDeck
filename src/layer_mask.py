@@ -2,7 +2,8 @@
 """Layer masks: show only part of a layer (a crop or a vignette), with a soft edge.
 
 Saved with the layer as "mask": {"shape": "rect" | "ellipse", "left", "right",
-"top", "bottom" (insets from each side of the media, fractions 0..0.49),
+"top", "bottom" (insets from each side of the media, fractions 0..0.49; -0.5..1.1
+in a mask an animated wipe or iris makes, marked "anim": true, animation.py),
 "feather" (soft edge width, a fraction of the media's shorter side, 0..0.5),
 "invert" (show only what is outside the shape)}.
 
@@ -26,6 +27,9 @@ SHAPES = ("rect", "ellipse")
 SHAPE_LABELS = {"rect": "Rectangle", "ellipse": "Ellipse"}
 SIDES = ("left", "right", "top", "bottom")
 MAX_INSET = 0.49
+# A mask made by an animated wipe or iris (animation.py; marked "anim": true) may reach
+# past the media's edges and past its middle.
+ANIM_INSETS = (-0.5, 1.1)
 MAX_FEATHER = 0.5
 
 
@@ -36,14 +40,15 @@ def clean(raw):
     if not isinstance(raw, dict) or raw.get("shape") not in SHAPES:
         return None
 
-    def num(key, hi):
+    def num(key, lo, hi):
         try:
             v = float(raw.get(key, 0.0))
         except (TypeError, ValueError):
             return 0.0
-        return 0.0 if v != v else min(hi, max(0.0, v))
-    left, right, top, bottom = (num(s, MAX_INSET) for s in SIDES)
-    feather = num("feather", MAX_FEATHER)
+        return 0.0 if v != v else min(hi, max(lo, v))
+    lo, hi = ANIM_INSETS if raw.get("anim") is True else (0.0, MAX_INSET)
+    left, right, top, bottom = (num(s, lo, hi) for s in SIDES)
+    feather = num("feather", 0.0, MAX_FEATHER)
     invert = bool(raw.get("invert", False))
     shape = raw["shape"]
     if shape == "rect" and not invert and left == right == top == bottom == feather == 0.0:
@@ -108,13 +113,40 @@ def factor(u, v, m, width, height):
     return 1.0 - t if invert else t
 
 
+def _smooth(d, feather):
+    t = np.clip(d / feather, 0.0, 1.0) if feather > 0 else (d >= 0).astype(np.float64)
+    return t * t * (3.0 - 2.0 * t)
+
+
 @functools.lru_cache(maxsize=16)
 def alpha_mask(width, height, m):
-    """uint8 HxW visibility (255 = fully visible) at pixel centers; read-only, cached."""
+    """uint8 HxW visibility (255 = fully visible) at pixel centers; read-only, cached.
+
+    A rectangle is worked out per row and per column (smoothstep keeps the order, so
+    the minimum of the two is the same as the 2-D formula): an animated wipe gives a
+    new mask every frame. An ellipse on a large picture with a soft edge is worked out
+    at a quarter of the size and scaled up (an iris)."""
     u = (np.arange(width, dtype=np.float64) + 0.5) / width
     v = (np.arange(height, dtype=np.float64) + 0.5) / height
-    uu, vv = np.meshgrid(u, v)
-    out = np.clip(factor(uu, vv, m, width, height) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    shape, lo_u, lo_v, hi_u, hi_v, feather, invert = m
+    if shape == "rect":
+        ax, ay = aspect(width, height)
+        fu = _smooth(np.minimum(u - lo_u, hi_u - u) * ax, feather)
+        fv = _smooth(np.minimum(v - lo_v, hi_v - v) * ay, feather)
+        f = np.minimum.outer(fv, fu)
+        f = 1.0 - f if invert else f
+    elif width * height > 1_000_000 and feather >= 0.02:
+        import cv2
+        sw, sh = max(1, width // 4), max(1, height // 4)
+        su = (np.arange(sw, dtype=np.float64) + 0.5) / sw
+        sv = (np.arange(sh, dtype=np.float64) + 0.5) / sh
+        uu, vv = np.meshgrid(su, sv)
+        f = cv2.resize(factor(uu, vv, m, width, height).astype(np.float32), (width, height),
+                       interpolation=cv2.INTER_LINEAR)
+    else:
+        uu, vv = np.meshgrid(u, v)
+        f = factor(uu, vv, m, width, height)
+    out = np.clip(f * 255.0 + 0.5, 0, 255).astype(np.uint8)
     out.setflags(write=False)
     return out
 

@@ -1,0 +1,10 @@
+{
+  "id": "org.visualdeck.example.moving-bars",
+  "name": "Moving Bars (example)",
+  "version": "1.0.0",
+  "api": "1.0",
+  "entry": "moving_bars.py",
+  "description": "An example plugin: a live source of moving color bars (bars://), a cue action that writes to the log, a video output that saves PNG snapshots, and a menu item.",
+  "author": "The VisualDeck Project",
+  "license": "MPL-2.0"
+}

@@ -19,7 +19,7 @@ For the operator of a show someone else programmed (a theater performance, an ev
 VisualDeck plays video and still images on one or more displays, cue by cue. The grid in the middle of the window is the show: each column is a cue, each row is a layer. Layers lower in the grid are drawn on top of the ones above them.
 
 - Add media: Insert › Add Media to Project… (Ctrl+I). Files appear in the media list on the left.
-- Build cues: drag a file from the media list onto a cell of the grid.
+- Build cues: drag a file from the media list onto a cell of the grid. It starts centered and sized to fit its display, whole and with its shape kept (the position editor's Fit).
 - Choose the output: Output (above the preview) › the display the audience sees.
 - Run the show: GO (Space) goes to the next cue; click a cue header to cut straight to that cue.
 - Save: File › Save (Ctrl+S). Saves are atomic and the previous version is kept as .bak. Unsaved changes are also autosaved every 2 minutes to a separate file (never into the show); if VisualDeck closes unexpectedly, opening the show again offers to recover them.
@@ -39,13 +39,23 @@ Supported media: video .mp4, .mov, .avi, .mkv; images .jpg, .jpeg, .png, .bmp, .
 - Click a cue header to cut straight to that cue (no transition). Ctrl+1 … Ctrl+9 go to cues 1–9 with their transition.
 - Drag a cue header left or right to reorder cues; drag a layer header to reorder layers. An amber bar shows where it will land and the dragged label says “after” or “before” which cue or layer. Drop on a header. The cue on the output keeps playing.
 - Right-click a cue header: Cue Settings…, Rename, Duplicate Cue (a copy right after it, with its media, cell settings and cue settings but no cue number), Clear Cue, Delete Cue.
-- Right-click a layer header: Rename, Clear Layer, Delete Layer. With Output set to Multiple, the ⚙ button under a layer header chooses the display that layer goes to.
+- Right-click a layer header: Rename, Clear Layer, Delete Layer. With Output set to Multiple, the ⚙ button under a layer header chooses the display that layer goes to, and Also on adds more displays (see Outputs and test patterns).
 - Drag a cell onto another cell to swap them; hold Ctrl while dropping to copy instead.
 - Double-click a cell, or right-click › Edit, to open the position editor. Right-click › Loop turns looping on or off for a video; Clear empties the cell.
 - Insert › Cue (Ctrl+Shift+C) and Insert › Layer (Ctrl+Shift+L) add a column or row. Adding or deleting a layer does not interrupt the cue on the output.
 - Edit › Undo (Ctrl+Z) and Redo (Ctrl+Shift+Z or Ctrl+Y) step back and forward through changes to the grid: media in cells and their position-editor settings, cue and layer names, cue settings, cues and layers added, deleted or moved, layer displays, the media list, and the schedule. Up to 100 steps; changes less than 0.6 s apart count as one. Output settings (the display, corner pins, edge blends) are not undone. An undo is an edit like any other: with blind editing, a change to the live cue waits for Update Output, and the cue on the output never restarts.
 
 Header marks: • the cue has its own transition, → it continues by itself, * it has notes.
+
+## Text and surtitles
+
+Insert › Add Text… makes a picture of text to use like any image: a title, a credit, an announcement, a slide. Type the text, choose the font (Sans, Sans Bold, Serif or Mono, or the full path of a font file), its size in pixels, color, outline and its outline color, where it goes (Across: left, center or right; Up and down: top, middle or bottom), the margin from the edge, how wide the lines may be before they wrap, and a box behind it with its opacity. The preview shows it on the display's size. Add puts it in the media list; drag it onto cells.
+
+Insert › Surtitles… makes one cue per title from a script: paste the text with a blank line between titles, choose the layer and the cue to start from, and the style (a box at the bottom to begin with). Make Cues puts each title on that layer in the next cue, adding cues at the end when there are not enough, and names each cue after its first words. GO then steps through the titles; Edit › Undo removes them all at once.
+
+- Right-click a text item in the media list › Edit Text… to change it: the new picture replaces the old one in every cell (with blind editing, the cue on the output waits for Update Output).
+- The pictures are PNG files with transparency, drawn at the display's size, in a folder named after the show (“<show> text” next to the show file; before the show is saved, in ~/.visualdeck/text). The show remembers how each was made, so a show opened where a picture is missing draws it again, and Collect Show copies them like other media.
+- Text is drawn once, so it costs no more than any still image while the show runs.
 
 ## Sound
 
@@ -68,6 +78,10 @@ Insert › Add Live Source… adds a network stream or a camera to the media lis
 - A source is opened once and shared by every cue that uses it, so a fade between two cues with the same camera works. The next cue's sources are connected before GO, so the picture is there at once.
 - If the signal stops, the last picture stays on the output and VisualDeck reconnects by itself; Output Health shows the source as retrying (an error while it is on the output).
 - Position, size, rotation, opacity, color and masks work as for videos. A live source has no length: “Continue when its videos end” ignores it.
+- NDI®: ndi://<source name>, for example ndi://STUDIO-PC (Camera 1). Find Devices also lists the NDI sources on the network. NDI needs the NDI Runtime on this computer: install NDI Tools or the NDI Runtime from ndi.video. To send VisualDeck's picture as an NDI source, see Video outputs. NDI® is a registered trademark of Vizrt NDI AB.
+- Blackmagic DeckLink and UltraStudio inputs: on Windows, Desktop Video's capture driver makes the card a capture device, so Find Devices lists it (dshow://video=<its name>).
+- Spout (Windows): spout://<sender name>, or spout:// for the active sender, receives the picture of another program on this computer (Resolume, TouchDesigner and others that send Spout); Find Devices lists the senders. To send VisualDeck's picture to them, see Video outputs.
+- Plugins can add other kinds of live source with their own addresses (Window › Plugins); the examples in the Add Live Source window list them.
 
 ## Running the show
 
@@ -78,7 +92,7 @@ Insert › Add Live Source… adds a network stream or a camera to the media lis
 - Blackout (Ctrl+B): fades the output to black with the show's transition; the button turns red (OUTPUT BLACK). GO then continues with the next cue.
 - Go to cue 1–9 with its transition: Ctrl+1 … Ctrl+9. Clicking a cue header cuts to it.
 - Show › Start Cue From… (rehearsals): choose a cue and a time into it (12.5 or 1:02.5); Start cuts to the cue with its videos and their sound at that point, as if it had been playing that long, allowing for each video's speed, in and out points, direction and loop. The cue clock and the cue's follow count from there. On the browser remote: type the time in “Start a cue from…”, then tap the cue (the field clears after one use).
-- Transition and Timing (under the preview) are the show default; a cue can override them in Cue Settings. Fade is a straight crossfade, Smooth Fade eases in and out, Dip to Black fades the old cue to black and then the new one up (each half takes half the time). Transition None cuts; the next cue's videos are prepared before the cut, so a cut never shows black.
+- Transition and Timing (under the preview) are the show default; a cue can override them in Cue Settings. Fade is a straight crossfade, Smooth Fade eases in and out, Dip to Black fades the old cue to black and then the new one up (each half takes half the time). Wipe uncovers the new cue from a side, Push slides it in from a side while the old one goes out the other, Iris opens it as a circle from the middle, and Image Wipe uncovers it in the order of a picture's brightness (dark parts first: a gradient, a shape, a texture). Options… next to the transition (the Transition options window) sets the side they come from, the soft edge (0–50 % of the way; not for Push) and the Image Wipe's picture for the show; a cue's own (Cue Settings) has the same options. An Image Wipe whose picture is missing is drawn as a fade, and Preshow Check says so; Collect Show copies the pictures. Transition None cuts; the next cue's videos are prepared before the cut, so a cut never shows black.
 - Presentation Mode (under the preview; Show › Presentation Mode On/Off, Ctrl+P) makes the show run by itself: see the Presentation Mode topic.
 - Show › Cue Settings (live cue)… (Ctrl+E) opens the settings of the cue on the output; Show › Go to Cue 1 … 9 is a reminder of Ctrl+1 … Ctrl+9.
 
@@ -104,19 +118,35 @@ Presentation Mode plays the cue list by itself, like a slideshow: one GO starts 
 
 To have some cues continue by themselves and others wait for GO, leave Presentation Mode off and use Cue Settings › Then: Continue to the next cue after a number of seconds, or when its videos end, on the cues that should continue.
 
+## Starting with the computer
+
+For a show that runs by itself (a foyer screen, an exhibition, a shop window), VisualDeck can come back on its own after a restart or a power cut. File › Preferences… › Startup:
+
+- Start VisualDeck when you sign in to Windows: adds VisualDeck to the programs your account starts when you sign in (Task Manager › Startup apps lists it; if it shows Disabled there, Windows does not start it). Untick it to remove it; uninstalling VisualDeck removes it too.
+- When it starts this way, run Presentation Mode if the show has it on (on by default): the show's Presentation Mode starts by itself, as if GO were pressed, so it goes to the next cue at once and then on every Seconds. Started by hand, VisualDeck always waits for GO.
+
+Every start, by hand or at sign-in, opens the last show (the first one under File › Recent Projects), opens its output on the displays it uses and puts up the cue that was live when the show was saved. Save the show on the cue it should start on. A show schedule (Show › Schedule…) runs as usual.
+
+Started at sign-in, VisualDeck asks nothing that would wait for an answer. Unsaved changes found from before (after a crash or a power cut) are not loaded: the show runs as it was saved, and the changes are offered the next time you open the show. A show from a newer version opens without the warning, and a show that cannot be opened leaves an empty show. The log (Help › Open Log Folder) records each of these.
+
+Three settings are the computer's, not VisualDeck's. Windows must sign in by itself: Microsoft's Autologon tool (Sysinternals) does that, and keeps the password encrypted in the registry, where anyone with administrator rights can read it, so use an account made for the show. To start again after a power cut, set the computer's firmware (BIOS or UEFI) to turn on when power returns; the setting's name depends on the maker. And set Windows Update's active hours, so it does not restart the computer during the show. While VisualDeck is open, Windows does not sleep or turn the displays off.
+
 ## Cue settings and follow
 
 Right-click a cue header › Cue Settings… (Ctrl+E for the live cue):
 
 - Name.
-- Transition: Show default, None (cut), Fade, Smooth Fade or Dip to Black, and its fade time (blank uses the show default).
+- Transition: Show default, None (cut), Fade, Smooth Fade, Dip to Black, Wipe, Push, Iris or Image Wipe, and its time (blank uses the show default). For Wipe, Push, Iris and Image Wipe: the side the new cue comes from, the soft edge and the picture (see Running the show).
 - Then: Wait for GO, Continue to the next cue after a number of seconds, or Continue when its videos end (the longest video). The time counts from the cut or from the start of the cue's fade. A countdown appears above the preview; GO, BACK or Blackout cancel it. “When its videos end” waits for the video itself to reach its end (or its out point) rather than a computed time, so a slow start does not cut off its last frames; if the video is stuck it continues 2 s late.
 - Notes: shown above the preview while the cue is live (and on the browser remote).
 - Number (next to Name): an optional cue number such as 12 or 12.5, shown on the header. OSC /visualdeck/cue 12.5 and MIDI Program Change use it before the cue's position, so inserting a cue does not change what a remote calls up. Ctrl+1 … Ctrl+9 and the browser remote's list stay positional.
 - Timecode: HH:MM:SS:FF. With MIDI Setup › Follow MIDI timecode or LTC Setup › Follow LTC on, VisualDeck goes to the cue (with its transition) when the running timecode reaches that time. Jumping the timecode (locate, rewind) changes nothing; the next time reached while running does. A time reached during a fade runs when the fade ends.
 - Keep ready: the cue's videos stay loaded and paused on their first frame, like the next cue's, so jumping to it out of order (a standby, an encore) is as quick as GO. At most four cues are kept ready this way; each keeps a decoder busy. While following timecode, the cue the timecode reaches next is kept ready by itself, and so is a scheduled cue in the minute before it runs.
+- Actions (Edit…): things the cue does when it starts, in order, added by plugins: for example Projector power, Projector shutter and Projector input (PJLink, below). They run beside the output and never hold it up; one that fails is logged and shown in Output Health. They run when the cue starts (GO, a click, a follow, a remote, Start From), not when a show is opened. A show keeps the actions of a plugin this computer does not have, and skips them.
 
 While Presentation Mode runs, its timer is used instead of per-cue follows.
+
+Projectors (PJLink, a plugin that comes with VisualDeck): in Window › Plugins › PJLink projector control › Settings…, list the projectors as Name=address, separated by commas (Main=192.168.1.50, Side=192.168.1.51; add :port if not 4352), and the PJLink password if they use one. Cue actions then turn them on or off, close or open the shutter (A/V mute) and choose the input (31 is usually HDMI 1); Projector names one, or All. Window › Plugin Tools › Projectors (PJLink)… shows each one's power, shutter, input, lamp hours and errors. Projectors take 30 s or more to warm up and to cool down.
 
 ## Blind editing
 
@@ -129,7 +159,7 @@ By default, editing the cue that is on the output does not change the output. Yo
 
 ## Position editor
 
-Double-click a cell (or right-click › Edit). The canvas on the left shows the layer on its output. The settings are on the right, in sections: Position and size, Opacity and blend, Color, Playback (videos only), Mask and Effects. Click a section's name to open or close it; a closed section shows what is set in it (for example “50 %, Add” or the effects' names), and the sections you leave open are open again for the next layer. Drag the picture to move it, drag a corner to resize it (hold Ctrl to keep its shape), then Save (Enter) or Cancel (Esc).
+Double-click a cell (or right-click › Edit). The canvas on the left shows the layer on its output. The settings are on the right, in sections: Position and size, Opacity and blend, Color, Playback (videos only), Mask, Warp points, Effects and Animation (see Animation). Click a section's name to open or close it; a closed section shows what is set in it (for example “50 %, Add” or the effects' names), and the sections you leave open are open again for the next layer. Drag the picture to move it, drag a corner to resize it (hold Ctrl to keep its shape), then Save (Enter) or Cancel (Esc).
 
 - Opacity (0–100 %) multiplies with fades.
 - Blend: Normal, Add, Multiply or Screen. Blend modes need Performance Mode; the other render modes draw them as Normal.
@@ -143,6 +173,30 @@ Double-click a cell (or right-click › Edit). The canvas on the left shows the 
 - Effects (Performance mode only): shader effects on the layer's picture — Blur, Invert, Kaleidoscope, Mirror, Pixelate, RGB Split, Tint, Trails (fading trails behind what moves) or Wave — each with its own controls. Add effect… adds one (up to four, applied in order: each works on the result of the one above it); ▲ ▼ change the order and ✕ removes one. Effects are drawn before position, opacity, color, mask and blend. The editor's canvas shows them as the output draws them (moving ones move) while the output window is open in Performance Mode; the line under the canvas says when it cannot. Wave moves by itself, so a still image with Wave is redrawn every frame. Balanced and Compatibility mode draw the layer without its effect. Each effect is described in the Shader effects topic.
 - Your own effects: put ISF filter files (.fs, the Interactive Shader Format: a GLSL shader with a JSON header, with an image input named inputImage) in the folder .visualdeck\effects in your user folder. They are listed, and changes to them used, the next time you open a layer's editor; a file with the name of a built-in effect replaces it. File › Collect Show copies the show's own effects into an effects folder next to the collected show, and a show finds the effects in the effects folder next to its file first. Filters with float, bool, long, color and point2D inputs work, also with several passes and buffers (PASSES with TARGET, PERSISTENT, FLOAT, WIDTH and HEIGHT); extra images, audio inputs and imported images do not (the editor says why). If the output cannot compile an effect, the layer is drawn without it and the editor shows the compiler's message with the file's line number.
 - With live editing, changes reach the output while you drag; with blind editing they wait for Update Output.
+
+## Animation
+
+Position editor › Animation moves a layer while its cue plays: an entrance, an exit and keyframes. They play in every render mode, on the output and in the preview. Preview plays them on the editor's canvas (an exit set for leaving the cue or for a remote control is played half a second after the rest); clicking the canvas stops it.
+
+- Entrance: Fade (a dissolve), Fly (from just outside an edge, or from a point given in percent of the display), Slide (a short move with a fade), Push (from one whole display away), Zoom (from nothing), Spin (a turn while growing), Wipe (revealed from a side) or Iris (a circle opening from the middle), with its Time, Delay and Easing (Linear, Ease in, Ease out, Ease in and out, Overshoot, Bounce). When: when the cue starts, or by remote control (the layer stays hidden until then).
+- Exit: the same kinds, moving out. When: when the cue is left (the layer stays on top of the next cue until its exit has played, whatever the next cue's transition; a video keeps playing until then), after a time (At, seconds after the cue starts; the layer then stays out for the rest of the cue), or by remote control.
+- Keyframes: set the position, size, rotation and opacity the layer has at a time (seconds from the cue's start): type the time in At, place the layer on the canvas (or set opacity), and press Set key. Between two keys the layer moves with ease in and out. Click a key in the list to see and change it (press Set key again), Delete removes it. Before the first key the layer holds it, after the last it holds the last, or starts again from the first with Loop the keyframes. An entrance or exit moves the keyframed layer in or out.
+- Presets: Save as… keeps the animation under a name in the show; Apply gives it to the layer you are editing.
+- Remote control: /visualdeck/layer_in and /visualdeck/layer_out over OSC (or POST /api/layer/<n>/in and /out) play a layer's entrance or exit now; see Remote control. A layer without an exit fades out in half a second.
+- Start Cue From starts the animations as far in as the videos. Update Output does not start an entrance again (the cue keeps running); GO to the cue does.
+- A wipe or an iris works with a mask: while it runs, it replaces a layer's own ellipse mask (a rectangle mask is kept). A Fly starts outside the display by the layer's own size; Push and Slide do not depend on it.
+
+## Live visuals
+
+For VJ sets, concerts and club nights: a beat clock, clips launched on the beat, generated pictures, effects that follow the music, and controller lights.
+
+- Tempo (under the preview): the show's tempo in beats a minute and four dots for the beats of a bar. Tap (Show › Tap Tempo, Ctrl+Shift+M, OSC /visualdeck/tap) on each beat: the tempo follows the last taps and the beat falls on the taps; a pause of more than 2 s starts a new count. Type a tempo and press Enter to set it (OSC /visualdeck/bpm). The tempo is saved with the show.
+- Preferences › Tempo takes the beat from MIDI clock instead (the MIDI input of Remote control; Start puts the beat at 1, Stop holds it, Continue goes on) or from an Ableton Link session through Carabiner, a free program from Deep Symmetry that runs beside VisualDeck and joins the session (VisualDeck reads its tempo and beat on TCP port 17000 and tries again every 2 s when it is not running). The row under the preview then shows the source (“Link, 2 peers”, “MIDI clock: no clock”), and taps change nothing.
+- Clip launch mode (Show › Clip Launch Mode, saved with the show): the grid becomes a clip launcher, as in VJ programs. Click a cell to play it on its layer in place of what that layer plays (from any cue); click the playing cell again, or an empty cell of that layer, to stop the layer. Click a cue's header to launch the whole column as a scene: every layer plays its cell there, and layers with no cell there stop. GO launches the next scene, BACK the one before; Presentation Mode and remotes that go to a cue launch scenes too. Show › Launch Clips sets when a launch takes effect: At Once, On the Next Beat or On the Next Bar of the tempo (the tempo's row then ends in “· beat” or “· bar”). A launched cell has a green border, a cell waiting for its beat a blinking amber one, a layer about to stop a blinking red one. Launches are cuts (no fades), and a cell's edits reach the output the next time it is launched. OSC /visualdeck/launch and /visualdeck/stop_layer, HTTP /api/launch and /api/stop_layer. Clicks launch while editing is locked; moving cells does not.
+- A pad controller as the grid (Window › MIDI Grid…): its pads are the cells (rows are layers, the top row layer 1; columns are cues from First cue shown on). A pad press launches its cell in clip launch mode (an empty pad stops its layer), or goes to its cue otherwise; notes learned for GO, BACK, Blackout or Update Output keep their meaning. The pads come in on the MIDI input (Preferences › Remote control › MIDI, set to the controller); the lights go out on the output port chosen in MIDI Grid, one Note On per pad whose velocity sets its color: Empty pad, Has media, Playing, Waiting to start, Waiting to stop. Controller fills these in for an APC mini (taken from a description of the controller, not tried on one) or a generic 8 × 8 pad grid; set them for yours from its manual. Only changes are sent; Preshow Check says whether the lights are on.
+- Effects that follow the music: in an effect's controls (Position editor › Effects, or Window › Output Effects), open Follow sound or beat and choose, for any slider, list or on/off input, what moves it: Level (the whole sound), Bass, Mid or Treble, Beat (a pulse on every beat of the tempo, falling away before the next) or Bar (a ramp over each bar of four beats). By sets how far: +100% moves it across its whole range at full signal, −50% half way the other way; the slider sets where it rests. A list steps through its choices; an on/off input turns the other way while the signal is past half. Colors and points do not follow.
+- The sound comes from an audio input: Preferences › Tempo › Sound for effects (Off by default). Use a line from the sound desk, a microphone, or a loopback device for what this computer plays. Each of Level, Bass, Mid and Treble has its own automatic gain (quiet and loud rooms both move effects across their range); very quiet sound (below about −40 dBFS) counts as silence. With the input off, inputs that follow the sound rest where their sliders are, and Preshow Check says so. Like all effects, this needs Performance Mode.
+- Generators (Insert › Add Generator…): pictures VisualDeck makes itself, with no media file. Color; Gradient (two colors, linear at an angle or radial from the middle); Noise (soft clouds moving between two colors: Size of a cloud, Speed, and a pattern number for another pattern); Live text (drawn like Add Text, with {time}, {hm} and {date} from this computer's clock, and Scroll to run it across as a ticker). The preview moves as the output will. They are added to the media list like a live source (drag one to a cell) and take position, opacity, masks, effects and animation like any layer, in every render mode. Edit Generator… (right-click it in the media list) changes it everywhere the show uses it; the output shows the change the next time its cue starts. They are played by the Generators plugin that comes with VisualDeck (Window › Plugins); with it off they are not drawn, and Preshow Check says so.
 
 ## Shader effects
 
@@ -160,22 +214,53 @@ Effects change a layer's picture (Position editor › Effects) or everything a d
 
 - Seeing the result: the position editor's canvas shows the layer with its effects in Performance Mode; the output shows them when the cue is on it (with blind editing, after Save and Update Output).
 - Effects run at the size the layer is drawn on the output (a 4K clip shown at 1920 wide runs its effects at 1920), so they cost no more than the picture the audience sees.
+- Inputs can also follow the sound or the beat (Follow sound or beat, under the inputs): see Live visuals.
+- Presets on this computer (under the effects): Save as… keeps the effects with all their settings (and what their inputs follow) under a name, for any show on this computer; Apply puts a preset's effects in place of the ones there (in Window › Output Effects it asks first, as that reaches the output at once); Delete removes it. They are kept in effect_presets.json in the .visualdeck folder of your user folder; an effect missing on this computer is named “(missing)”.
 - Remote control: every input can be set by OSC (/visualdeck/effect), the browser remote (Effects on the output) and MIDI faders (MIDI Setup); see the OSC commands topic.
 - Your own effects: ISF filter files (.fs) in the folder .visualdeck\effects in your user folder (see Position editor).
 - If the graphics card cannot compile an effect, the layer is shown without it, the editor shows the compiler's message, and Output Health turns to WARN.
 
 ## Outputs and test patterns
 
-- Output: None (no output window), a single display, or Multiple: then the ⚙ button under each layer header chooses that layer's display.
+- Output: None (no output window), a single display, or Multiple: then the ⚙ button under each layer header chooses that layer's display, and Also on puts the same layer on more displays (for example the same picture on a projector and a confidence monitor, or on two projectors). Each display keeps its own corner pin, mesh, edge blend and output effects; the layer's position is the same on each, relative to that display's size.
 - Window › Corner Pin, Mesh and Edge Blend…: drag the four corners of a display's picture so it lines up with a screen a projector hits at an angle (keystone). Click a corner and use the arrow keys for 1 px steps (Shift: 10 px); Reset Corners puts them back.
 - Mesh warp (same window, Edit mesh points): for a curved screen or a surface four corners cannot fit. Choose how many points (Columns and Rows, 2 to 9; changing them keeps the shape), then drag a point or click it and use the arrow keys. The picture bends smoothly through every point, inside the corner pin (moving a corner moves the whole mesh). A shape that would fold the picture over itself is refused. Reset Mesh makes it flat again. In Balanced and Compatibility Mode a change takes a moment (about a tenth of a second at 1080p) to reach the output.
+- Bézier handles (same window): tick Bézier handles and click a mesh point: four handles show the curve through it, across and down. Drag a handle to change how the picture bends at that point (the opposite handle follows, so the curve stays smooth); Smooth Point gives it back its own smooth curve. A point with handles keeps them when it is moved. Changing the number of points keeps the shape but drops the handles.
+- Surfaces (same window): Add Surface sends a part of the display's picture to its own place on the output, so one projector can cover several set pieces. Each surface has a name, its part of the picture (left, top, right, bottom in pixels of the picture the display is given: its own layout, or the whole canvas in Span mode), a turn (degrees), and its own corner pin and mesh: choose it in Edit and drag as for the whole display. The first surface takes over the display's corner pin and mesh; with surfaces those of the whole display are not used, and outside the surfaces the output is black. Later surfaces are drawn over earlier ones. Edge blend and mask cover the whole display. Delete removes the chosen surface. Window › Test Pattern › Grid per Surface draws a grid with its name in each surface's part, to line them up.
+- Mask picture (same window): a picture (PNG, JPEG, …, any size: it is stretched to the display) whose white parts show and black parts are hidden, grays in between; Invert swaps them. It is applied last, in the projector's own coordinates, so it stays put whatever the picture does: paint it to keep light off a proscenium, a doorway or the audience. Preshow Check warns when a mask picture is missing; Collect Show copies them.
 - Edge blend (same window): where two projectors overlap, give each the overlap in pixels on that side (Left, Right, Top, Bottom). The picture fades out across it so the overlap is not brighter. Gamma matches the projector (2.2 is typical); Curve sets how quickly the fade rises. Both apply at once, in every render mode, and are saved with the show. The output preview shows the result.
 - Window › Span Displays…: one picture across displays side by side, e.g. two projectors whose edges overlap. Tick the displays (left to right), give the overlap in pixels, keep Blend the overlaps on, and Apply: Output becomes Span, every layer goes to every display in the span, and the position editor lays layers out on the whole picture (its size is shown in the window). Each display shows its part at full resolution; corner pins, meshes and edge blends still work per display for fine alignment. The preview shows the whole picture. Remove Span goes back to the first display; the edge blends Apply set stay on the displays, so remove them in Corner Pin, Mesh and Edge Blend… if a display is used alone.
 - A span can also be a grid (a video wall, four projectors): set Displays per row and a Vertical overlap; the displays fill the rows top to bottom, left to right, in their screen order.
-- Slices: tick Set each display's part by hand to give the picture's size and, for each display, the rectangle of the picture it shows (x, y, width, height in pixels; it starts from the layout above). A part of another size than its display is scaled to fill it, so one display can show a zoomed part of the picture, or an LED processor can take its input from any part. Parts may overlap or leave gaps; blends are not set for them (set them in Corner Pin, Mesh and Edge Blend).
+- Slices: tick Set each display's part by hand to give the picture's size and, for each display, the rectangle of the picture it shows (x, y, width, height in pixels; it starts from the layout above). A part of another size than its display is scaled to fill it, so one display can show a zoomed part of the picture, or an LED processor can take its input from any part. Parts may overlap or leave gaps; blends are not set for them (set them in Corner Pin, Mesh and Edge Blend). Turned ° turns a part on the picture (clockwise): its display shows that turned rectangle upright, for a projector or LED panel mounted on its side.
 - Window › Output Effects… (Performance mode only): shader effects on everything a display shows — the same effects as a layer's (Invert, Tint, Mirror, Kaleidoscope, Wave, …), up to four in order — after its layers and before its corner pin, mesh and edge blend. It changes the output at once, also with blind editing, and is saved with the show (not in output presets). Parts of the display no layer covers stay black whatever the effect does to black, so a fade to black or Blackout still ends in black.
-- Window › Output Presets…: save the output setup (the output, each layer's display, corner pins, meshes, edge blends and a span) under a name, and apply it to any show later, e.g. one preset per venue or rig. Presets are kept on this computer. Apply asks first, changes the output at once, and warns when the preset was made for other displays.
-- Window › Test Pattern (Ctrl+T toggles the grid): Grid (edges, aspect circle, center), Color bars with a gray ramp, or White, drawn at each display's resolution. It asks before replacing a live output; Off puts the previous output back (its videos restart).
+- Window › Output Presets…: save the output setup (the output, each layer's display and the displays it is also on, corner pins, meshes with their handles, edge blends, mask pictures, surfaces and a span with its slices) under a name, and apply it to any show later, e.g. one preset per venue or rig. Presets are kept on this computer. Apply asks first, changes the output at once, and warns when the preset was made for other displays.
+- Window › Test Pattern (Ctrl+T toggles the grid): Grid (edges, aspect circle, center), Color bars with a gray ramp, White, or Grid per Surface (a grid in each surface's part), drawn at each display's resolution. It asks before replacing a live output; Off puts the previous output back (its videos restart).
+
+## Video outputs
+
+Window › Video Outputs… sends a display's picture to other programs and devices: NDI on the network, Spout to programs on the same computer, and others that plugins add. What is sent is exactly what the display shows, with its corner pin, mesh, edge blend and output effects.
+
+- Add…: Name; Send with (the kinds of output the running plugins offer); Picture of (the display to send); Size (blank sends the display's own size, or type e.g. 1280x720 for a smaller copy); Frames per second (blank sends every frame drawn); and the settings of that kind of output (such as the name receivers see).
+- Edit…, Turn On/Off and Remove change an output at once; the list shows each one's status and frames per second.
+- The display must be in use: chosen under Output (above the preview), or in Multiple with layers on it, or part of a span. Without a picture an output waits.
+- A picture that does not change (a still cue) is sent again once a second, so a receiver that connects later still gets it.
+- Each output copies its display from the graphics card every frame: in Performance Mode one frame after it is shown, without waiting for the card. If Output Health shows late frames, give the output a smaller size or fewer frames per second.
+- An output that fails (its receiver, network or device) is shown with the error here and in Output Health, and is opened again after 1 s, then up to every 5 s. It never holds up the display.
+- Blackmagic DeckLink (Send with Blackmagic DeckLink, Windows): the picture plays out of a DeckLink or UltraStudio card's SDI or HDMI output. Set Size and Frames per second to a mode the card has (for example 1920x1080 at 50 or 59.94); Device is the card's name in Desktop Video Setup, or blank for the first card. With a reference signal (black burst or tri-level) on the card's reference input, the card locks its output to it; the status says reference locked or no reference. It needs Blackmagic Desktop Video.
+- Spout (Send with Spout, Windows): the picture becomes a Spout sender with the Sender name you give it, for other programs on this computer. If one shows it upside down, tick Flip vertically.
+- NDI® (Send with NDI): the picture becomes an NDI source named <this computer> (<NDI name>) on the network; Groups limits who sees it. It needs the NDI Runtime (NDI Tools, ndi.video).
+- Video outputs are saved for this computer, not in the show.
+
+## Backup machine
+
+A second computer with the same show and the same media can follow this one cue for cue, so its picture is ready if the main computer fails. Connect both computers' outputs to a video router, a switcher or the projectors' second inputs, and set them up in Window › Backup…:
+
+- On the main computer: This is the main computer, and the backup computer's address (for example 192.168.1.21). Apply.
+- On the backup: This is the backup computer, and the main computer's address (or blank: the first main computer heard). Apply. Both use UDP port 47900 unless you change it on both; a firewall must let it through.
+- The backup then does what the main one does: each cue with the same transition, Blackout, and a cue started on the main computer before the backup joined is joined at the same point (Start From). Edits are not copied: copy the saved show to the backup (Collect Show) after changes.
+- If the main computer fails: switch the video to the backup, then press Take Over (Ctrl+Shift+T, or Show › Take Over From Main) on the backup. It stops following and runs the show with its own GO. Follow Main Again goes back to following.
+- Window › Backup shows the state (sending, following and when the main computer was last heard, or IN CONTROL), and so does Output Health; when the backup has not heard the main computer for 2 s, Output Health reports an error.
+- Automatic takeover (the backup takes over by itself when the main computer goes quiet) is part of the Professional edition.
 
 ## Output Health
 
@@ -183,7 +268,7 @@ The line under the preview shows OK, WARN or ERROR with the output frame rate, l
 
 - Late frame: a gap longer than 1.5 output frames while video or a fade is on screen.
 - Render cost, errors by type with the last message, how long cuts waited for videos, missing media, and which GPU draws the output.
-- One row per video: on the output or preloaded, playing or held, hardware (HW) or software (SW) decoding, clip and decode frame rate, frames decoded, shown and dropped. In every render mode a video larger than 1920 × 1080 that is drawn at half its size or less (a 4K clip at Fit on a 1080p display) is scaled to that size as it is decoded, which costs the output much less; its row then says, for example, “scaled to 1920×1080”. Warp points on the layer keep its full size.
+- One row per video: on the output or preloaded, playing or held, hardware (HW) or software (SW) decoding, clip and decode frame rate, frames decoded, shown and dropped. In every render mode a video larger than 1920 × 1080 that is drawn at half its size or less (a 4K clip at Fit on a 1080p display) is scaled to that size as it is decoded, which costs the output much less; its row then says, for example, “scaled to 1920×1080”. Warp points on the layer keep its full size. A HAP or HAP Alpha clip played forward in Performance Mode is not decoded at all: its frames are already graphics-card textures (DXT) and go to the card as they are; its row says HAP to GPU. Hap Q, DXV and HAP played backward are decoded by FFmpeg as before.
 - Copy Report puts everything on the clipboard (useful for support); Open Log Folder opens the logs. The Process line shows the app's memory (now and the highest so far), threads and how long it has been running; on Windows also the GDI objects it holds (Windows stops drawing for a program at 10,000, so a number that keeps rising is a fault to report). The Python line shows how many objects the app holds and its garbage collector's pauses: while it collects, everything waits, so a pause longer than a frame (16.7 ms at 60 fps) is a late frame. The Effects line counts the shader effects on the output; one the graphics card could not compile turns the status to WARN with the compiler's message (the layer or display is shown without it).
 - Displays: if a display or projector is plugged in or out while VisualDeck runs, the status turns WARN. Nothing moves by itself; Rescan Displays restarts the output with the displays connected now (a short black frame, videos start again).
 
@@ -221,6 +306,12 @@ OSC (Open Sound Control) is how show-control software (QLab, Companion and a Str
 - **/visualdeck/start_from  (cue, seconds)**: Start Cue From (rehearsals): cut to the cue (as for /cue) with its videos and their sound that many seconds in, as Show › Start Cue From… does. Seconds as a number or "m:ss". Example: /visualdeck/start_from 4 "1:30"
 - **/visualdeck/effect  (layer, input, value(s))**: Set an input of the shader effect on a layer of the cue on the output (layer 1 = first). The input by its name in the effect file or its label in the editor (any case); with several effects on the layer, 2:amount is the second effect's and Invert:amount the first Invert's. One number for a slider, a whole number or an on/off (not 0 = on); three or four numbers 0–1 for a color; two for a point. Kept within the input's range. Changes the output at once, also with blind editing, and the cue in the show. Example: /visualdeck/effect 1 amount 0.5
 - **/visualdeck/display_effect  (display, input, value(s))**: The same for a display's effect (Window › Output Effects; display 0 = first). Saved with the show. Example: /visualdeck/display_effect 0 tint 1 0.5 0
+- **/visualdeck/layer_in  (layer (optional))**: Play the entrance of a layer of the cue on the output now (layer 1 = first; without a layer, every layer's): a layer whose entrance waits for a remote control appears, any other plays its entrance again. Example: /visualdeck/layer_in 2
+- **/visualdeck/layer_out  (layer (optional))**: Play the exit of a layer of the cue on the output now (its own exit, or a half-second fade when it has none); without a layer, every layer's. The layer stays out until the cue starts again or layer_in. Example: /visualdeck/layer_out 2
+- **/visualdeck/tap  (none)**: Tap Tempo: a beat now (the tempo follows the last taps; Show › Tap Tempo, Ctrl+Shift+M). With MIDI clock or Ableton Link as the tempo's source, taps change nothing. Example: /visualdeck/tap
+- **/visualdeck/bpm  (tempo)**: Set the tempo, 20 to 300 beats a minute; the beat goes on from where it is. Not while MIDI clock or Ableton Link sets it. Example: /visualdeck/bpm 128
+- **/visualdeck/launch  (layer, cue)**: Clip launch mode (Show › Clip Launch Mode): play the clip in that layer's cell of that cue (both by position, 1 = first) on its layer, at once or on the next beat or bar (Show › Launch Clips). The clip already playing on that layer stops it instead. Outside clip launch mode: ignored. Example: /visualdeck/launch 2 5
+- **/visualdeck/stop_layer  (layer)**: Clip launch mode: stop what that layer plays, at once or on the next beat or bar. Example: /visualdeck/stop_layer 2
 - **/visualdeck/ping  (none)**: Replies /visualdeck/pong with the live cue's number and name to the sender's address and port: a show-control system can check that VisualDeck is running. Example: /visualdeck/ping
 
 - Addresses are not case sensitive. A message VisualDeck does not understand (a wrong address, a cue that does not exist, the wrong arguments) is ignored and written to the log; the live show is not affected.
@@ -243,8 +334,28 @@ Scripts and show-control systems can use the same commands over HTTP. Every comm
 - **POST /api/cue/<n>/from/<seconds>**: Start Cue From: cue n (position) that many seconds in (12.5 or 1:02.5).
 - **POST /api/effect/<layer>/<input>/<value>**: As /visualdeck/effect over OSC; a color or a point as numbers separated by commas (1,0.5,0).
 - **POST /api/display_effect/<display>/<input>/<value>**: As /visualdeck/display_effect over OSC.
+- **POST /api/layer/<layer>/in**: As /visualdeck/layer_in over OSC: that layer's entrance now (1 = first; all for every layer).
+- **POST /api/layer/<layer>/out**: As /visualdeck/layer_out over OSC: that layer's exit now.
+- **POST /api/tap**: As /visualdeck/tap over OSC: Tap Tempo.
+- **POST /api/bpm/<tempo>**: As /visualdeck/bpm over OSC: set the tempo (20 to 300).
+- **POST /api/launch/<layer>/<cue>**: As /visualdeck/launch over OSC: clip launch mode, play that layer's cell of that cue (both by position).
+- **POST /api/stop_layer/<layer>**: As /visualdeck/stop_layer over OSC: clip launch mode, stop that layer.
 
 Example: curl -X POST -H "X-VisualDeck: 1" http://localhost:7701/api/go
+
+## Plugins
+
+Plugins add to VisualDeck: live sources (such as NDI or Spout), video outputs, actions a cue runs when it starts, ways to control VisualDeck, effects and tools. Window › Plugins… lists the plugins this computer has, what each adds, and whether it is running.
+
+- Turn Off / Turn On: plugins are turned on and off when VisualDeck starts, so restart it to apply. A plugin that is off adds nothing.
+- Settings…: a plugin's own settings (an address, a name, a password), saved for this computer.
+- Install from .zip…: installs a plugin from the .zip it comes in; it starts the next time VisualDeck starts. Open Plugins Folder shows where installed plugins are (~/.visualdeck/plugins); a plugin's folder can also be copied there by hand. Plugins that come with VisualDeck are in the plugins folder of the installation.
+- A plugin runs inside VisualDeck with the same rights as VisualDeck itself: it can read and change files and use the network. Install plugins only from people you trust.
+- Window › Plugin Tools lists the windows and commands that plugins add (shown only when a plugin adds one).
+- A plugin that fails to start, or reports an error while running, is listed with the error in Window › Plugins and in Output Health (the Plugins line, and a warning). It never stops the output: its source shows its last picture, and the rest of the show runs as usual.
+- Professional plugins (automatic backup takeover, several machines in sync, timeline mode, remote management) run only with a Professional license; without one they are listed as needing it. Help › License… shows this computer's edition and installs a license file.
+
+Writing a plugin: docs/PLUGINS.md in the source code describes the plugin API (version 1.0), with an example.
 
 ## Preferences
 
@@ -253,10 +364,12 @@ File › Preferences… (Ctrl+comma) lists its pages on the left: click one, or 
 - Editing the live cue: wait for Update Output (recommended) or apply immediately.
 - Remote control: OSC, the browser remote, MIDI, LTC and DMX (see Remote control).
 - Audio: where the sound of videos plays, the sound delay and Test Sound (see Sound).
-- Rendering: Performance Mode (OpenGL; best quality, blend modes, GPU preview), Balanced Mode (labeled Recommended) or Compatibility Mode (safe mode, CPU only). Advanced Performance Options (Performance Mode only): asynchronous PBO uploads, VSync (smoother, more latency), multi-threaded decoding.
+- Rendering: Performance Mode (OpenGL; best quality, blend modes, GPU preview), Balanced Mode (labeled Recommended) or Compatibility Mode (safe mode, CPU only). Advanced Performance Options (Performance Mode only): asynchronous PBO uploads, VSync (off by default: the steadiest frame timing measured; turn it on if the output tears), frame lock, multi-threaded decoding.
+- Frame lock (NVIDIA swap group, Quadro Sync): the output joins NVIDIA's swap group, so its frames change together with the other displays in the group; with a Quadro Sync card, also with other computers and with house sync (genlock). It needs an NVIDIA professional GPU (and the sync card for more than one computer); Output Health's Frame lock line says whether it locked, and warns when it is on but not available. Other GPUs ignore it.
 - Find Best Setting For Me (Rendering) runs a short drawing test (Performance Test) in Performance and in Balanced Mode, each in its own process, and offers the faster one (Compatibility Mode if neither runs). It measures drawing speed only: effects, blend modes and warp points on the GPU need Performance Mode whatever it suggests.
 - Video decoding: GPU Hardware Acceleration, Software decoding (default) or a hardware decoder; the Health window shows whether hardware decoding really engaged. Compatibility Mode always decodes in software.
 - Video decoding › Test with a Video…: decodes a video you choose in software and with each hardware decoder this computer offers (for example D3D11VA on Windows) and shows the frames per second of each in the Decoding Test window, marking decoders that were not really used. Use it picks the fastest; then Save and Apply. A video that decodes below its own frame rate stutters.
+- Startup: start VisualDeck when you sign in, and run Presentation Mode when it starts that way (see Starting with the computer).
 
 Save and Apply restarts the output only when a setting on the Rendering or Video decoding page changed: the output redraws and the live cue starts again, so change those before the show. The other pages never touch the output or mark the show changed.
 
@@ -278,6 +391,8 @@ Shortcuts are ignored while you type in a text field (except F1).
 | Ctrl+E | Cue Settings of the live cue |
 | Ctrl+P | Presentation mode on/off |
 | Ctrl+L | Lock or unlock editing (GO, BACK and Blackout still work) |
+| Ctrl+Shift+T | Backup machine: take over from the main computer |
+| Ctrl+Shift+M | Tap Tempo: each press is a beat (M for metronome) |
 
 **Output**
 
@@ -321,7 +436,7 @@ Shortcuts are ignored while you type in a text field (except F1).
 ## Troubleshooting
 
 - Black output: check Output (above the preview), that the cue has media, and the Health window (missing media, errors).
-- Stutter: look at late frames and the decoder rows in Output Health; try Performance Mode, a hardware decoder, or Make Playback Copy… (right-click the video in the media list; a 1080p copy of a 4K clip). Very heavy files (for example 4K at a high bit rate) may need converting to a lighter format beforehand with a tool such as FFmpeg or HandBrake.
+- Stutter: look at late frames and the decoder rows in Output Health; try Performance Mode, a hardware decoder, or Make Playback Copy… (right-click the video in the media list; a 1080p copy of a 4K clip). Very heavy files (for example 4K at a high bit rate) may need converting to a lighter format beforehand with a tool such as FFmpeg or HandBrake; HAP is the lightest to play in Performance Mode (see Output Health).
 - On laptops with two GPUs, the Health window shows which one draws the output.
 - Logs: Help › Open Log Folder (~/.visualdeck/app.log). Times include the UTC offset.
 - Help › Soak Test…: before a long show or an installation, let VisualDeck play the open show by itself (GO every few seconds, each cue with its own transition) for as long as you choose, and record memory, threads, decoders, GPU textures, frame rate, late frames, errors, sound underruns, Python objects and garbage collector pauses (and which kinds of objects grew). At the end it says in plain words whether anything kept growing or went wrong (memory is compared at the same cue, since cues differ, and only in runs of 11 minutes or more: before that it is still warming up), and leaves a CSV and a summary in ~/.visualdeck/soak/. It plays on the output; nothing in the show is changed or saved. If the show stops after its last cue, the run starts again from the first. Closing the window does not stop a run; Stop does.
@@ -332,9 +447,14 @@ Shortcuts are ignored while you type in a text field (except F1).
 - Help › Keyboard Shortcuts: the Keyboard shortcuts topic.
 - Help › Open Log Folder: the folder with app.log (what VisualDeck did and any errors, with times).
 - Help › Soak Test…: see Troubleshooting. Help › About VisualDeck: the version and the license.
+- Help › License…: this computer's edition (Community, or Professional with the name it is licensed to) and Install License File… for a Professional license (see Plugins).
 
 ## About VisualDeck
 
-VisualDeck 1.0 (version 1.0.0), Community Edition, is a live-visuals and media-server application, free software under the Mozilla Public License 2.0 (MPL-2.0): see LICENSE in the installation folder, and THIRD_PARTY_NOTICES.md for the libraries it includes and their licenses.
+VisualDeck 1.1 (version 1.1.0) is a live-visuals and media-server application, free software under the Mozilla Public License 2.0 (MPL-2.0): see LICENSE in the installation folder, and THIRD_PARTY_NOTICES.md for the libraries it includes and their licenses.
+
+Without a license VisualDeck is the Community edition. The Professional edition is the same program with a Professional license, which lets the Professional plugins run; Help › License… shows which edition this computer has.
 
 Built with Python, Tk, pygame/SDL, PyOpenGL, PyAV (FFmpeg), NumPy, OpenCV, Pillow and python-osc.
+
+NDI® is a registered trademark of Vizrt NDI AB (ndi.video). VisualDeck uses the NDI Runtime installed on the computer and does not include it.

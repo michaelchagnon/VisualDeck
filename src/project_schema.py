@@ -21,10 +21,12 @@ CURRENT = 2
 KNOWN_KEYS = {
     "version", "schema_version", "settings", "grid", "cues", "layers", "project_media", "media_info",
     "outputs", "transitions", "presentation", "media_cells", "cue_settings", "go_at_end", "schedule",
+    "text_media", "anim_presets", "tempo", "plugin_data",
     "autosave_of", "autosaved_at",     # only in autosave files; never kept in a saved show
 }
 GO_AT_END = ("wrap", "stop")   # GO on the last cue with media: back to the first cue, or stay
-TRANSITION_TYPES = ("None", "Fade", "Smooth Fade", "Dip to Black")
+TRANSITION_TYPES = ("None", "Fade", "Smooth Fade", "Dip to Black", "Wipe", "Push", "Iris", "Image Wipe")
+TRANSITION_SIDES = ("left", "right", "top", "bottom")     # where a wipe or push comes from (transitions.py)
 # How each fade type moves: see render_engine.transition_alphas
 TRANSITION_CURVES = {"Fade": "linear", "Smooth Fade": "smooth", "Dip to Black": "dip"}
 FOLLOW_MODES = ("after", "end")
@@ -51,6 +53,45 @@ def unknown_keys(data: dict) -> dict:
     return {k: v for k, v in data.items() if k not in KNOWN_KEYS}
 
 
+def clean_extra_screens(raw):
+    """{row: [display, ...]}: the other displays a layer is also on (Multiple mode)."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, v in raw.items():
+        try:
+            row = int(k)
+        except (TypeError, ValueError):
+            continue
+        if row < 0 or not isinstance(v, list):
+            continue
+        screens = sorted({int(x) for x in v if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < 64})
+        if screens:
+            out[str(row)] = screens
+    return out
+
+
+MAX_CUE_ACTIONS = 16
+
+
+def clean_cue_actions(raw):
+    """[{"kind": "<plugin id>:<action>", "params": {name: str|int|float|bool}}] (plugins.py).
+    Actions of plugins that are not installed are kept: the show may move to a
+    computer that has them."""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for a in raw[:MAX_CUE_ACTIONS]:
+        if not isinstance(a, dict) or not isinstance(a.get("kind"), str) or ":" not in a["kind"] \
+                or len(a["kind"]) > 200:
+            continue
+        params = a.get("params") if isinstance(a.get("params"), dict) else {}
+        params = {str(k)[:100]: v for k, v in params.items()
+                  if isinstance(v, (str, int, float, bool)) and not (isinstance(v, str) and len(v) > 2000)}
+        out.append({"kind": a["kind"], "params": params})
+    return out
+
+
 def clean_cue_settings(raw) -> dict:
     """Validate per-cue settings; drop anything malformed instead of failing."""
     out = {}
@@ -66,6 +107,14 @@ def clean_cue_settings(raw) -> dict:
         clean = {}
         if s.get("transition") in TRANSITION_TYPES:
             clean["transition"] = s["transition"]
+        if s.get("transition_from") in TRANSITION_SIDES:
+            clean["transition_from"] = s["transition_from"]
+        soft = s.get("transition_soft")
+        if isinstance(soft, (int, float)) and not isinstance(soft, bool) and 0 <= soft <= 0.5:
+            clean["transition_soft"] = float(soft)
+        img = s.get("transition_image")
+        if isinstance(img, str) and img.strip():
+            clean["transition_image"] = img[:4096]
         dur = s.get("duration")
         if isinstance(dur, (int, float)) and not isinstance(dur, bool) and 0 <= dur <= 600:
             clean["duration"] = float(dur)
@@ -92,6 +141,9 @@ def clean_cue_settings(raw) -> dict:
             clean["timecode"] = tc
         if s.get("ready") is True:
             clean["ready"] = True                          # Keep Ready: always preloaded
+        acts = clean_cue_actions(s.get("actions"))
+        if acts:
+            clean["actions"] = acts                        # plugins' cue actions, run when the cue starts
         if clean:
             out[str(int(col))] = clean
     return out

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Make website/static/og.png (1200x630) from docs/images/main-window.png and the site's fonts (TTF sources)."""
 import sys
 from PIL import Image, ImageDraw, ImageFont, ImageFilter

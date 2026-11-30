@@ -226,6 +226,7 @@ def player_status(key, info):
         "decode_fps": round(pacer.actual_fps, 1) if pacer is not None and getattr(pacer, "actual_fps", 0) else None,
         "hw_requested": getattr(p, "hw_accel", None),
         "hw_engaged": getattr(p, "hw_engaged", None),
+        "hap_gpu": bool(getattr(p, "hap_gpu", False)),
         "last_error": getattr(p, "last_error", None),
         "frames_shown": getattr(q, "taken", None),
         "frames_dropped": getattr(q, "dropped", None),
@@ -323,6 +324,16 @@ def assess(snap):
         warns.append("effects on the output need Performance Mode")
     if snap.get("missing_media"):
         warns.append(f"{snap['missing_media']} missing media file(s)" + names_text(snap.get("missing_media_names")))
+    for name, msg in (snap.get("plugins") or {}).get("problems") or []:
+        warns.append(f"plugin {name}: {msg}"[:200])
+    if (snap.get("backup") or {}).get("lost"):
+        errors.append("backup: the main computer is lost (Take Over: Ctrl+Shift+T)")
+    fl = snap.get("frame_lock")
+    if fl and fl[0] == "unavailable":
+        warns.append(f"frame lock is on but not available: {fl[1]}"[:200])
+    for vo in snap.get("video_out") or []:
+        if vo.get("state") == "error":
+            warns.append(f"video output {vo.get('name')}: {vo.get('error')}"[:200])
     if errors:
         return "error", errors + warns
     return ("warn" if warns else "ok"), warns

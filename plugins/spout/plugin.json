@@ -1,0 +1,11 @@
+{
+  "id": "org.visualdeck.spout",
+  "name": "Spout",
+  "version": "1.0.0",
+  "api": "1.0",
+  "entry": "spout",
+  "description": "Spout senders on this computer as live layers (spout://), and a display's picture sent as a Spout sender (Window › Video Outputs), to share video with other programs on the same Windows computer (Resolume, TouchDesigner, OBS with its Spout plugin, and others). Uses the SpoutGL package (BSD-3-Clause), part of VisualDeck's Windows build.",
+  "author": "The VisualDeck Project",
+  "license": "MPL-2.0",
+  "platforms": ["win32"]
+}

@@ -113,7 +113,8 @@ def test_current_setup_is_captured(blind_ci):
     ci.output_warps, ci.output_blends, ci.layer_screens = {"0": PIN}, {"0": BLEND}, {"2": 0}
     p = ci._current_output_preset()
     assert p == {"mode": "Display 0", "layer_screens": {"2": 0}, "warps": {"0": PIN}, "blends": {"0": BLEND},
-                 "meshes": {}, "span": None, "displays": [[1920, 1080]]}
+                 "meshes": {}, "span": None, "displays": [[1920, 1080]], "extra_screens": {}, "masks": {},
+                 "surfaces": {}}
 
 
 def test_dialog_save_apply_delete(blind_ci, monkeypatch):

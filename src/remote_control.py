@@ -22,6 +22,12 @@ Addresses (arguments in brackets):
                                  The input by its name in the effect file or its label.
   /visualdeck/display_effect [display, input, value...]
                                  the same for a display's effect (display as in the app: 0 = first)
+  /visualdeck/layer_in [layer]   play that layer's entrance now (1 = first; no layer: every layer)
+  /visualdeck/layer_out [layer]  play that layer's exit now (a short fade when it has none)
+  /visualdeck/tap                Tap Tempo: a beat now
+  /visualdeck/launch [layer, cue] clip launch mode: play that layer's cell in that cue (by position)
+  /visualdeck/stop_layer [layer] clip launch mode: stop what that layer plays
+  /visualdeck/bpm [tempo]        set the tempo (20-300 beats a minute)
   /visualdeck/ping               replies /visualdeck/pong [live cue number, live cue name]
                                  to the sender's address and port
 
@@ -36,7 +42,9 @@ import threading
 log = logging.getLogger("visualdeck.remote")
 
 PREFIX = "/visualdeck"
-COMMANDS = ("go", "back", "blackout", "update", "cue", "start_from", "ping", "effect", "display_effect")
+COMMANDS = ("go", "back", "blackout", "update", "cue", "start_from", "ping", "effect", "display_effect",
+            "layer_in", "layer_out", "tap", "bpm", "launch", "stop_layer")
+LAYER_COMMANDS = ("layer_in", "layer_out")
 EFFECT_COMMANDS = ("effect", "display_effect")
 
 # Every OSC command, for Help (help_content) and checked against COMMANDS and
@@ -71,6 +79,28 @@ OSC_REFERENCE = [
     ("/visualdeck/display_effect", "display, input, value(s)",
      "The same for a display's effect (Window \u203a Output Effects; display 0 = first). Saved with the show.",
      "/visualdeck/display_effect 0 tint 1 0.5 0"),
+    ("/visualdeck/layer_in", "layer (optional)",
+     "Play the entrance of a layer of the cue on the output now (layer 1 = first; without a layer, every "
+     "layer's): a layer whose entrance waits for a remote control appears, any other plays its entrance again.",
+     "/visualdeck/layer_in 2"),
+    ("/visualdeck/layer_out", "layer (optional)",
+     "Play the exit of a layer of the cue on the output now (its own exit, or a half-second fade when it has "
+     "none); without a layer, every layer's. The layer stays out until the cue starts again or layer_in.",
+     "/visualdeck/layer_out 2"),
+    ("/visualdeck/tap", "none",
+     "Tap Tempo: a beat now (the tempo follows the last taps; Show \u203a Tap Tempo, Ctrl+Shift+M). With "
+     "MIDI clock or Ableton Link as the tempo's source, taps change nothing.", "/visualdeck/tap"),
+    ("/visualdeck/bpm", "tempo",
+     "Set the tempo, 20 to 300 beats a minute; the beat goes on from where it is. Not while MIDI clock or "
+     "Ableton Link sets it.", "/visualdeck/bpm 128"),
+    ("/visualdeck/launch", "layer, cue",
+     "Clip launch mode (Show \u203a Clip Launch Mode): play the clip in that layer's cell of that cue (both "
+     "by position, 1 = first) on its layer, at once or on the next beat or bar (Show \u203a Launch Clips). "
+     "The clip already playing on that layer stops it instead. Outside clip launch mode: ignored.",
+     "/visualdeck/launch 2 5"),
+    ("/visualdeck/stop_layer", "layer",
+     "Clip launch mode: stop what that layer plays, at once or on the next beat or bar.",
+     "/visualdeck/stop_layer 2"),
     ("/visualdeck/ping", "none",
      "Replies /visualdeck/pong with the live cue's number and name to the sender's address and port: "
      "a show-control system can check that VisualDeck is running.",
@@ -87,6 +117,21 @@ def parse(address, args):
         return None
     if cmd in EFFECT_COMMANDS:
         return effect_args(cmd, args)
+    if cmd in LAYER_COMMANDS:
+        return layer_args(cmd, args)
+    if cmd == "stop_layer":
+        got = layer_args(cmd, args) if args else None
+        return got if got is not None and got[1] is not None else None
+    if cmd == "launch":
+        return launch_args(args)
+    if cmd == "bpm":
+        if len(args) != 1:
+            return None
+        try:
+            v = float(args[0])
+        except (TypeError, ValueError):
+            return None
+        return ("bpm", v) if v == v and 20.0 <= v <= 300.0 else None
     if cmd == "start_from":
         if len(args) != 2:
             return None
@@ -116,6 +161,36 @@ def cue_arg(a):
         s = a.strip()
         return int(s) if s.isdigit() and int(s) >= 1 else s
     return None
+
+
+def launch_args(args):
+    """("launch", (layer 1.., cue position 1..)) or None if malformed."""
+    if len(args) != 2:
+        return None
+    out = []
+    for n in args:
+        if isinstance(n, str) and n.strip().isdigit():
+            n = int(n.strip())
+        if isinstance(n, bool) or not isinstance(n, (int, float)) or n != n or n != int(n) or n < 1:
+            return None
+        out.append(int(n))
+    return ("launch", tuple(out))
+
+
+def layer_args(cmd, args):
+    """(cmd, layer 1.. or None for every layer) or None if malformed."""
+    if not args:
+        return (cmd, None)
+    if len(args) != 1:
+        return None
+    n = args[0]
+    if isinstance(n, str):
+        if n.strip().lower() == "all":
+            return (cmd, None)
+        n = int(n.strip()) if n.strip().isdigit() else None
+    if isinstance(n, bool) or not isinstance(n, (int, float)) or n != n or n != int(n) or n < 1:
+        return None
+    return (cmd, int(n))
 
 
 def effect_args(cmd, args):

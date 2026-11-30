@@ -13,4 +13,6 @@ Pillow==11.3.0
 screeninfo==0.8.1
 PyOpenGL==3.1.9
 PyOpenGL-accelerate==3.1.9
+cramjam==2.14.0    # Snappy for HAP frames (hap.py; MIT)
 pywin32==306 ; sys_platform == 'win32'
+SpoutGL==0.1.2 ; sys_platform == 'win32'    # plugins/spout (BSD-3-Clause)

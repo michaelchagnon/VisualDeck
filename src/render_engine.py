@@ -22,6 +22,12 @@ import layer_mask
 import layer_warp
 import live_source
 import mesh_warp
+import modulation
+import plugins
+import hap
+import transitions
+import output_mask
+import output_surfaces
 import output_warp
 import sdl_audio_safe
 from ring_buffer import FastRingBuffer, SimpleFrameQueue
@@ -659,6 +665,7 @@ class BaseVideoPlayer(threading.Thread):
         self.frames_decoded = 0
         self.source_fps = None
         self.hw_engaged = None       # True/False once the first frame is decoded
+        self.hap_gpu = False         # HAP textures go to the GPU as they are (hap.py)
         self._pacer = None
         self.speed = 1.0             # playback speed (frames paced at clip rate x speed)
         self.loops = 0               # times the clip has started again (audio follows it)
@@ -820,7 +827,8 @@ def layer_direction(layer):
 def _item_bytes(item):
     """Approximate memory of one converted frame (any output format)."""
     if isinstance(item, dict):
-        return sum(v.nbytes for v in item.values() if isinstance(v, np.ndarray))
+        return sum(v.nbytes if isinstance(v, np.ndarray) else len(v) for v in item.values()
+                   if isinstance(v, (np.ndarray, bytes, bytearray)))
     if isinstance(item, tuple) and item and isinstance(item[0], (bytes, bytearray)):
         return len(item[0])
     return getattr(item, 'nbytes', 0)
@@ -928,9 +936,10 @@ class GPUVideoPlayerThread(BaseVideoPlayer):
                     lo = self._take_start(container, stream) or in_pts
                     if lo:
                         container.seek(lo, stream=stream)     # the key frame before the in (or start) point
+                hap_gpu = self._hap_gpu_ok(stream)
                 while self.is_running and self.direction == 'forward':
                     got_frame = False
-                    for frame in container.decode(stream):
+                    for frame in (self._hap_frames(container, stream) if hap_gpu else container.decode(stream)):
                         if not self.is_running:
                             break
                         if frame.pts is not None:
@@ -939,10 +948,16 @@ class GPUVideoPlayerThread(BaseVideoPlayer):
                             if out_pts is not None and frame.pts >= out_pts:
                                 break                     # the out point: end of this pass
                         got_frame = True
-                        if not reported_hw:
+                        to_gpu = isinstance(frame, HapGPUFrame)
+                        if to_gpu != self.hap_gpu and to_gpu:
+                            log.info(f"Decode {name}: HAP {frame.item['format'].upper()} textures straight "
+                                     f"to the GPU")
+                            self.hw_engaged = False
+                        self.hap_gpu = to_gpu
+                        if not reported_hw and not to_gpu:
                             self._report_decode_mode(stream, frame)
                             reported_hw = True
-                        output_item = self._convert_frame(frame)
+                        output_item = frame.item if to_gpu else self._convert_frame(frame)
                         try:
                             if hasattr(self.frame_queue, 'put_nowait_drop_old'):
                                 self.frame_queue.put_nowait_drop_old(output_item)
@@ -1209,6 +1224,52 @@ class GPUVideoPlayerThread(BaseVideoPlayer):
             time.sleep(0.05)
         return self.is_running
 
+    # HAP straight to the GPU (hap.py), in Performance Mode once its GL context has said it
+    # has S3TC (DXT) textures (OpenGLRenderEngine sets it; read for every frame), forward playback.
+    HAP_GPU = False
+
+    def _hap_gpu_ok(self, stream):
+        try:
+            cc = stream.codec_context
+            # Sizes in whole 4 x 4 blocks only: a padded texture would show its padding at the edges.
+            return (self.output_format == 'yuv' and self.direction == 'forward'
+                    and cc.name == 'hap' and cc.width % 4 == 0 and cc.height % 4 == 0)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _hap_frames(self, container, stream):
+        """HapGPUFrame for each packet whose textures go to the GPU as they are; frames
+        FFmpeg decodes for the kinds hap.py leaves to it (Hap Q and others)."""
+        w = stream.codec_context.width
+        h = stream.codec_context.height
+        warned = False
+        for packet in container.demux(stream):
+            if packet.size == 0:
+                # The end of the file: FFmpeg hands over the frames it still holds. With frame
+                # threading it holds up to one per thread, so skipping this lost the last frames
+                # of every loop of a Hap Q clip, and all of a clip shorter than the thread count.
+                for frame in packet.decode():
+                    yield frame
+                continue
+            data = bytes(packet) if self.HAP_GPU else b''
+            fmt = hap.texture_format(data) if data else None
+            if fmt is not None:
+                try:
+                    fmt, tex = hap.decode(data)
+                    if len(tex) < hap.expected_size(fmt, w, h):
+                        raise hap.HapError(f"{len(tex)} bytes for {w}x{h} {fmt}")
+                    yield HapGPUFrame(packet.pts, {
+                        'format': fmt, 'width': w, 'height': h, 'data': tex,
+                        'timestamp': float(packet.pts * packet.time_base) if packet.pts is not None else 0.0})
+                    continue
+                except hap.HapError as e:
+                    if not warned:
+                        log.warning(f"{os.path.basename(self.path)}: HAP frame not taken to the GPU ({e}); "
+                                    f"decoding it instead")
+                        warned = True
+            for frame in packet.decode():
+                yield frame
+
     def _report_decode_mode(self, stream, frame):
         self.hw_engaged = bool(getattr(stream.codec_context, 'is_hwaccel', False))
         if self.hw_accel and self.hw_accel not in ('auto', 'none'):
@@ -1281,6 +1342,30 @@ class GPUVideoPlayerThread(BaseVideoPlayer):
                     return sized_frame(arr, (frame.width, frame.height))
             self.scaled_to = None
             return to_rgb_array(frame, fmt)
+
+
+def gl_extensions():
+    """The current GL context's extension names (a set; empty if they cannot be read)."""
+    names = set()
+    try:
+        n = int(glGetIntegerv(GL_NUM_EXTENSIONS))
+        for i in range(n):
+            names.add(glGetStringi(GL_EXTENSIONS, i).decode('ascii', 'replace'))
+    except Exception:  # noqa: BLE001 - before GL 3.0: one string
+        try:
+            names.update(glGetString(GL_EXTENSIONS).decode('ascii', 'replace').split())
+        except Exception:  # noqa: BLE001
+            pass
+    return names
+
+
+class HapGPUFrame:
+    """A HAP frame whose DXT texture goes to the GPU as it is (hap.py)."""
+    __slots__ = ('pts', 'item')
+
+    def __init__(self, pts, item):
+        self.pts = pts
+        self.item = item
 
 
 class SizedFrame(np.ndarray):
@@ -1463,6 +1548,117 @@ class LiveSourcePlayer(GPUVideoPlayerThread):
             self.state = 'stopped'
 
 
+_PLUGIN_TO_RGBA = {'rgb': cv2.COLOR_RGB2RGBA, 'bgr': cv2.COLOR_BGR2RGBA, 'bgra': cv2.COLOR_BGRA2RGBA}
+_PLUGIN_TO_BGRA = {'rgb': cv2.COLOR_RGB2BGRA, 'rgba': cv2.COLOR_RGBA2BGRA, 'bgr': cv2.COLOR_BGR2BGRA}
+
+
+def plugin_frame_item(arr, pixel_format, output_format):
+    """A plugin source's frame (numpy (h, w, 3|4) uint8 in `pixel_format`: rgb,
+    rgba, bgr or bgra) as a player queue item for `output_format`: 'yuv'
+    (Performance Mode: an RGBA frame dict), 'pygame' (Balanced: BGRA bytes and
+    size), 'numpy' (Compatibility: BGR or BGRA), or 'rgb' (an RGB array)."""
+    fmt = str(pixel_format or 'rgba').lower()
+    a = np.asarray(arr)
+    if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] != (4 if fmt in ('rgba', 'bgra') else 3) \
+            or fmt not in ('rgb', 'rgba', 'bgr', 'bgra'):
+        raise ValueError(f"a {pixel_format} frame must be uint8 (height, width, "
+                         f"{4 if fmt in ('rgba', 'bgra') else 3}); got {a.dtype} {a.shape}")
+    h, w = a.shape[:2]
+    a = np.ascontiguousarray(a)
+    if output_format == 'yuv':
+        rgba = a.copy() if fmt == 'rgba' else cv2.cvtColor(a, _PLUGIN_TO_RGBA[fmt])
+        return {'format': 'rgba', 'width': w, 'height': h, 'rgba': rgba, 'timestamp': time.monotonic()}
+    if output_format == 'pygame':
+        bgra = a if fmt == 'bgra' else cv2.cvtColor(a, _PLUGIN_TO_BGRA[fmt])
+        return (bgra.tobytes(), (w, h))
+    if output_format == 'rgb':
+        return a.copy() if fmt == 'rgb' else cv2.cvtColor(a, {'rgba': cv2.COLOR_RGBA2RGB, 'bgr': cv2.COLOR_BGR2RGB,
+                                                              'bgra': cv2.COLOR_BGRA2RGB}[fmt])
+    if fmt == 'bgr':                                       # Compatibility Mode: BGR, or BGRA with alpha
+        return a.copy()
+    if fmt == 'bgra':
+        return a.copy()
+    return cv2.cvtColor(a, cv2.COLOR_RGBA2BGRA if fmt == 'rgba' else cv2.COLOR_RGB2BGR)
+
+
+class PluginSourcePlayer(LiveSourcePlayer):
+    """A live source that a plugin provides (plugins.py, e.g. ndi://): the
+    plugin's Source opens it and hands over frames; this thread converts them
+    for the render mode, keeps only the newest, and reopens the source with a
+    growing pause when it fails, like LiveSourcePlayer. Never raises."""
+
+    IDLE_SLEEP = 0.002
+
+    def __init__(self, path, frame_queue, entry, output_format='yuv'):
+        super().__init__(path, frame_queue, output_format=output_format)
+        self.entry = entry
+        self.has_audio = False
+
+    def run(self):
+        name = live_source.label(self.path)
+        plugin = self.entry['plugin']
+        backoff = 0.5
+        while self.is_running:
+            self.state = 'connecting' if self.frames_decoded == 0 else 'retrying'
+            src = None
+            try:
+                src = self.entry['factory'](self.path)
+                if hasattr(src, 'open'):
+                    src.open()
+            except Exception as e:  # noqa: BLE001
+                self.last_error = f"cannot open: {plugin.record_error(f'open {name}', e)}"
+                self.state = 'retrying'
+                log.warning(f"Live source {name}: {self.last_error}; retrying in {backoff:.1f} s")
+                self._close_source(src)
+                if not self._sleep_interruptible(backoff):
+                    break
+                backoff = min(backoff * 2, 5.0)
+                continue
+            log.info(f"Live source {name}: connected (plugin {plugin.id})")
+            try:
+                while self.is_running:
+                    arr = src.read()
+                    if arr is None:
+                        time.sleep(self.IDLE_SLEEP)
+                        continue
+                    # read per frame: a source may change it (NDI sends RGBA or BGRA)
+                    item = plugin_frame_item(arr, getattr(src, 'pixel_format', 'rgba'), self.output_format)
+                    try:
+                        self.frame_queue.put_nowait_drop_old(item)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    fps = getattr(src, 'fps', None)
+                    if fps:
+                        self.source_fps = round(float(fps), 3)
+                    self.frames_decoded += 1
+                    self.size = (int(arr.shape[1]), int(arr.shape[0]))
+                    self.last_frame_at = time.monotonic()
+                    self.state, self.last_error = 'playing', None
+                    backoff = 0.5
+            except Exception as e:  # noqa: BLE001 - a lost signal must never stop the player
+                if self.is_running:
+                    self.last_error = plugin.record_error(f'read {name}', e)
+            finally:
+                self._close_source(src)
+            if not self.is_running:
+                break
+            self.reconnects += 1
+            self.state = 'retrying'
+            log.warning(f"Live source {name}: signal lost ({self.last_error}); reconnecting")
+            if not self._sleep_interruptible(backoff):
+                break
+            backoff = min(backoff * 2, 5.0)
+        self.state = 'stopped'
+
+    @staticmethod
+    def _close_source(src):
+        if src is not None and hasattr(src, 'close'):
+            try:
+                src.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 WARP_VERTEX_SHADER = """
 #version 330 core
 layout (location = 0) in vec2 pos;
@@ -1481,6 +1677,22 @@ uniform vec4 viewport;   // x, y, width, height of this output in window pixels
 uniform vec4 edges;      // edge blend widths: left, right, top, bottom (0 = none), see edge_blend.py
 uniform vec2 blendShape; // curve, gamma
 uniform vec4 region;     // the part of the picture this output shows: x, y, width, height (0..1, y down)
+uniform vec3 regionRot;  // that part turned: cos, sin, the picture's width / height (span.py slices)
+uniform sampler2D maskTex;  // the display's mask picture (output_mask.py), top row first
+uniform int maskMode;    // 0 none, 1 white shows, 2 inverted
+uniform bool layered;    // one surface of several: nothing outside it (output_surfaces)
+vec2 regionPoint(vec2 uv) {
+    vec2 d = (uv - 0.5) * region.zw;
+    d.x *= regionRot.z;
+    d = vec2(regionRot.x * d.x - regionRot.y * d.y, regionRot.y * d.x + regionRot.x * d.y);
+    d.x /= regionRot.z;
+    return region.xy + 0.5 * region.zw + d;
+}
+float maskValue(vec2 p) {
+    if (maskMode == 0) return 1.0;
+    float m = texture(maskTex, p).r;
+    return maskMode == 2 ? 1.0 - m : m;
+}
 float ramp(float t) {
     t = clamp(t, 0.0, 1.0);
     float light = t < 0.5 ? 0.5 * pow(2.0 * t, blendShape.x) : 1.0 - 0.5 * pow(2.0 * (1.0 - t), blendShape.x);
@@ -1492,6 +1704,7 @@ void main() {
     vec3 s = hinv * vec3(p, 1.0);
     vec2 uv = s.xy / s.z;
     if (s.z <= 0.0 || uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+        if (layered) discard;
         FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
@@ -1500,7 +1713,8 @@ void main() {
     if (edges.y > 0.0 && 1.0 - p.x < edges.y) k *= ramp((1.0 - p.x) / edges.y);
     if (edges.z > 0.0 && p.y < edges.z) k *= ramp(p.y / edges.z);
     if (edges.w > 0.0 && 1.0 - p.y < edges.w) k *= ramp((1.0 - p.y) / edges.w);
-    vec2 q = region.xy + uv * region.zw;
+    k *= maskValue(p);
+    vec2 q = regionPoint(uv);
     FragColor = vec4(texture(picture, vec2(q.x, 1.0 - q.y)).rgb * k, 1.0);
 }
 """
@@ -1530,6 +1744,21 @@ uniform vec4 viewport;
 uniform vec4 edges;
 uniform vec2 blendShape;
 uniform vec4 region;
+uniform vec3 regionRot;
+uniform sampler2D maskTex;
+uniform int maskMode;
+vec2 regionPoint(vec2 uv) {
+    vec2 d = (uv - 0.5) * region.zw;
+    d.x *= regionRot.z;
+    d = vec2(regionRot.x * d.x - regionRot.y * d.y, regionRot.y * d.x + regionRot.x * d.y);
+    d.x /= regionRot.z;
+    return region.xy + 0.5 * region.zw + d;
+}
+float maskValue(vec2 p) {
+    if (maskMode == 0) return 1.0;
+    float m = texture(maskTex, p).r;
+    return maskMode == 2 ? 1.0 - m : m;
+}
 float ramp(float t) {
     t = clamp(t, 0.0, 1.0);
     float light = t < 0.5 ? 0.5 * pow(2.0 * t, blendShape.x) : 1.0 - 0.5 * pow(2.0 * (1.0 - t), blendShape.x);
@@ -1543,7 +1772,8 @@ void main() {
     if (edges.y > 0.0 && 1.0 - p.x < edges.y) k *= ramp((1.0 - p.x) / edges.y);
     if (edges.z > 0.0 && p.y < edges.z) k *= ramp(p.y / edges.z);
     if (edges.w > 0.0 && 1.0 - p.y < edges.w) k *= ramp((1.0 - p.y) / edges.w);
-    vec2 q = region.xy + uv * region.zw;
+    k *= maskValue(p);
+    vec2 q = regionPoint(uv);
     FragColor = vec4(texture(picture, vec2(q.x, 1.0 - q.y)).rgb * k, 1.0);
 }
 """
@@ -1576,13 +1806,44 @@ MIX_FRAGMENT_SHADER = """
 out vec4 FragColor;
 uniform sampler2D outgoing;
 uniform sampler2D incoming;
+uniform sampler2D shapeImage;  // an image wipe's picture, uploaded bottom row first
 uniform vec2 weights;    // transition_alphas()
 uniform vec4 viewport;
+// transitions.py: 0 a fade (weights), 1 wipe, 2 iris, 3 image wipe, 4 push
+uniform int kind;
+uniform int side;        // where the new cue comes from: 0 left, 1 right, 2 top, 3 bottom
+uniform float progress;
+uniform float soft;
+bool inside(vec2 p) { return p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0; }
 void main() {
     vec2 uv = (gl_FragCoord.xy - viewport.xy) / viewport.zw;
+    if (kind == 4) {
+        // The new cue is shifted (1 - progress) of the way back towards the side it comes from,
+        // the old one progress of the way on (y up here: "from the top" comes down from high y).
+        vec2 d = side == 0 ? vec2(1.0, 0.0) : side == 1 ? vec2(-1.0, 0.0) : side == 2 ? vec2(0.0, -1.0)
+                                                                                  : vec2(0.0, 1.0);
+        vec2 ut = uv + d * (1.0 - progress), uf = uv - d * progress;
+        FragColor = inside(ut) ? texture(incoming, ut) : inside(uf) ? texture(outgoing, uf) : vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
     vec4 a = texture(outgoing, uv), b = texture(incoming, uv);
+    vec2 w = weights;
+    if (kind >= 1) {
+        float v;
+        if (kind == 2) {
+            float asp = viewport.z / viewport.w;
+            v = length((uv - 0.5) * vec2(asp, 1.0)) / length(vec2(0.5 * asp, 0.5));
+        } else if (kind == 3) {
+            v = texture(shapeImage, uv).r;
+        } else {
+            v = side == 0 ? uv.x : side == 1 ? 1.0 - uv.x : side == 2 ? 1.0 - uv.y : uv.y;
+        }
+        float m = soft > 0.0 ? clamp((progress * (1.0 + soft) - v) / soft, 0.0, 1.0)
+                             : ((v < progress || progress >= 1.0) ? 1.0 : 0.0);
+        w = vec2(1.0 - m, m);
+    }
     // Alpha: the coverage (only a display with an effect clears its buffers to alpha 0).
-    FragColor = vec4(a.rgb * weights.x + b.rgb * weights.y, clamp(a.a * weights.x + b.a * weights.y, 0.0, 1.0));
+    FragColor = vec4(a.rgb * w.x + b.rgb * w.y, clamp(a.a * w.x + b.a * w.y, 0.0, 1.0));
 }
 """
 
@@ -1603,9 +1864,21 @@ class BaseRenderEngine:
         self.output_blends = {}  # monitor index -> edge blend (edge_blend.clean()), only when a side blends
         self.output_meshes = {}  # monitor index -> mesh warp (mesh_warp.clean()), only non-identity
         self.output_effects = {}  # monitor index -> shader effect (isf.clean()); drawn by the OpenGL engine
+        self.mod_signals = {}     # modulation.signals() for this frame (the render thread sets them)
         # monitor index -> ((x0, y0, x1, y1), (canvas w, canvas h)): the part of a
         # shared canvas the display shows (span.py); layers are laid out on the canvas
         self.output_regions = {}
+        self.output_region_rot = {}  # monitor index -> degrees its part of the canvas is turned (span slices)
+        self.output_masks = {}    # monitor index -> mask picture (output_mask.clean), applied last
+        self.output_surfaces = {}  # monitor index -> output_surfaces.for_engine(): parts of its picture, each pinned
+        # Video outputs (video_outputs.py): displays copied out after each frame drawn.
+        # {tap id: {'display': index, 'size': (w, h) or None, 'fps': max or None,
+        #  'deliver': fn(frame (h, w, 4) uint8 RGBA top row first, monotonic time)}}
+        self.output_taps = {}
+        self._tap_state = {}
+        self.anim_keep = set()    # players of layers still playing their exit (control_interface RenderThread)
+        self.frame_lock = False          # join NVIDIA's swap group (OpenGL engine; frame_lock.py)
+        self.frame_lock_state = None     # (state, message) after the output window opened
         # Set by a background job whose result changes the picture (the render
         # loop then draws even a still cue again); see PygameRenderEngine._mesh_job.
         self.redraw_pending = False
@@ -1618,14 +1891,14 @@ class BaseRenderEngine:
         self.static_cue_cache_misses = 0
 
     def is_cue_static(self, layers):
-        """Check if a cue contains only static media (no videos)."""
+        """Check if a cue contains only static media (no videos, nothing animated)."""
         if not layers:
             return True  # Empty cue is considered static
         
         for layer in layers.values():
             path = layer.get('path')
-            if is_streamed(path):
-                return False  # Found a video or live source, not static
+            if is_streamed(path) or layer.get('anim'):
+                return False  # a video, a live source or an animated layer: not static
         return True  # All media are static images
 
     def get_cue_cache_key(self, layers, target_monitor=None):
@@ -1731,18 +2004,50 @@ class BaseRenderEngine:
         pass
 
     def set_output_regions(self, regions):
-        """{monitor index: {'rect': [x0, y0, x1, y1], 'canvas': [w, h]}} (span.layout)."""
-        cleaned = {}
+        """{monitor index: {'rect': [x0, y0, x1, y1], 'canvas': [w, h], 'rotation': degrees}} (span.layout)."""
+        cleaned, rot = {}, {}
         for idx, raw in (regions or {}).items():
             try:
                 x0, y0, x1, y1 = (float(v) for v in raw['rect'])
                 cw, ch = (int(v) for v in raw['canvas'])
                 i = int(idx)
-            except (TypeError, ValueError, KeyError):
+                r = float(raw.get('rotation') or 0.0)
+            except (TypeError, ValueError, KeyError, AttributeError):
                 continue
             if 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1 and 0 < cw <= 32768 and 0 < ch <= 32768:
                 cleaned[i] = ((x0, y0, x1, y1), (cw, ch))
+                if r == r and r % 360:
+                    rot[i] = r % 360
         self.output_regions = cleaned
+        self.output_region_rot = rot
+        self._on_warps_changed()
+
+    def set_output_surfaces(self, surfaces):
+        """{monitor index: [surface dicts]} (output_surfaces.py); none or an empty list: none."""
+        cleaned = {}
+        for idx, raw in (surfaces or {}).items():
+            try:
+                i = int(idx)
+            except (TypeError, ValueError):
+                continue
+            got = output_surfaces.for_engine(raw)
+            if got:
+                cleaned[i] = got
+        self.output_surfaces = cleaned
+        self._on_warps_changed()
+
+    def set_output_masks(self, masks):
+        """{monitor index: {'image', 'invert'}} (output_mask.clean); a bad entry is no mask."""
+        cleaned = {}
+        for idx, raw in (masks or {}).items():
+            m = output_mask.clean(raw)
+            try:
+                i = int(idx)
+            except (TypeError, ValueError):
+                continue
+            if m is not None:
+                cleaned[i] = m
+        self.output_masks = cleaned
         self._on_warps_changed()
 
     def composition_size(self, idx):
@@ -1792,8 +2097,9 @@ class BaseRenderEngine:
 
     @property
     def output_effects_moving(self):
-        """True if a display's effect changes by itself (the output is redrawn every frame)."""
-        return any(isf.animated(fx['name']) for st in self.output_effects.values() for fx in st)
+        """True if a display's effect changes by itself or follows the sound or the beat
+        (the output is redrawn every frame)."""
+        return any(isf.animated(fx['name']) or fx.get('follow') for st in self.output_effects.values() for fx in st)
 
     def set_output_blends(self, blends):
         """{monitor index: {'left', 'right', 'top', 'bottom', 'curve', 'gamma'}}."""
@@ -1820,7 +2126,7 @@ class BaseRenderEngine:
         `force_restart_paths` may contain keys or file paths.
         """
         force = set(force_restart_paths or ())
-        keep = getattr(self, 'preroll_keep', None) or set()
+        keep = (getattr(self, 'preroll_keep', None) or set()) | getattr(self, 'anim_keep', set())
 
         wanted = {}
         scales = {}                                # key -> size to decode at (the largest any layer needs)
@@ -1874,8 +2180,13 @@ class BaseRenderEngine:
                 # One player per source, shared by every cue that uses it (no
                 # 'instance' key), never paused or restarted per cue.
                 q = FastRingBuffer(FRAME_BUFFER_SIZE)
-                player = LiveSourcePlayer(path, q, output_format={'opengl': 'yuv', 'cpu': 'numpy'}.get(
-                    self.mode, 'pygame'))
+                out_fmt = {'opengl': 'yuv', 'cpu': 'numpy'}.get(self.mode, 'pygame')
+                entry = plugins.ACTIVE.source_for(path) if (
+                    plugins.ACTIVE is not None and live_source.is_plugin(path)) else None
+                if live_source.is_plugin(path) and entry is None:
+                    continue                          # its plugin is not running: nothing to show
+                player = PluginSourcePlayer(path, q, entry, output_format=out_fmt) if entry is not None \
+                    else LiveSourcePlayer(path, q, output_format=out_fmt)
                 self.active_players[key] = {'player': player, 'type': 'live', 'queue': q, 'path': path}
                 player.start()
                 continue
@@ -1988,6 +2299,61 @@ class BaseRenderEngine:
             return cached
         return self._get_latest_video_frame(path)
 
+    # --- Video outputs (taps) ---------------------------------------------------------
+    def set_output_taps(self, taps):
+        """Which displays to copy out after each frame (see output_taps). Render thread."""
+        self.output_taps = dict(taps or {})
+        for tid in [t for t in self._tap_state if t not in self.output_taps]:
+            self._forget_tap(tid)
+
+    def _forget_tap(self, tid):
+        self._tap_state.pop(tid, None)
+
+    def _tap_due(self, tid, tap, now):
+        """True if this tap takes a frame now (its fps limit)."""
+        st = self._tap_state.setdefault(tid, {})
+        fps = tap.get('fps')
+        if fps and now - st.get('last', -1e9) < 1.0 / float(fps) - 0.002:
+            return False
+        st['last'] = now
+        return True
+
+    @staticmethod
+    def _deliver_tap(tap, frame, ts):
+        try:
+            tap['deliver'](frame, ts)
+        except Exception as e:  # noqa: BLE001 - a video output never stops the render loop
+            log.debug(f"Video output delivery failed: {e}")
+
+    def _tap_pygame(self, regions):
+        """Copy the displays in `regions` {display: (x, y, w, h) in the window} out of
+        the window surface (Balanced and Compatibility Mode), before the flip."""
+        if not self.output_taps or self.window is None:
+            return
+        now = time.monotonic()
+        for tid, tap in list(self.output_taps.items()):
+            rect = regions.get(tap.get('display'))
+            if rect is None or not self._tap_due(tid, tap, now):
+                continue
+            try:
+                x, y, w, h = rect
+                ww, wh = self.window.get_size()
+                w, h = min(w, ww - x), min(h, wh - y)
+                if w <= 0 or h <= 0:
+                    continue
+                sub = self.window.subsurface((x, y, w, h))
+                arr = np.frombuffer(pygame.image.tobytes(sub, 'RGBA'), np.uint8).reshape(h, w, 4)
+                size = tap.get('size')
+                if size and tuple(size) != (w, h):
+                    arr = cv2.resize(arr, tuple(size), interpolation=cv2.INTER_AREA)
+                else:
+                    arr = arr.copy()
+                arr[..., 3] = 255
+            except Exception as e:  # noqa: BLE001
+                log.debug(f"Video output capture failed: {e}")
+                continue
+            self._deliver_tap(tap, arr, now)
+
     def render_layers_to_image(self, layers, dimensions, reference_monitor=None):
         """CPU composite of `layers` into an RGBA PIL image of size `dimensions`.
 
@@ -2042,6 +2408,15 @@ class BaseRenderEngine:
     def _video_frame_to_pil(frame, scale_x, scale_y):
         if frame is None:
             return None
+        if isinstance(frame, dict) and frame.get('format') in ('dxt1', 'dxt5'):
+            # A HAP frame on its way to the GPU: a quarter-size picture of it (one pixel per
+            # 4 x 4 block, hap.block_means) is plenty for the preview, then scaled.
+            out = (int(frame['width'] * scale_x), int(frame['height'] * scale_y))
+            if out[0] <= 0 or out[1] <= 0:
+                return None
+            small = hap.block_means(frame['format'], frame['data'], frame['width'], frame['height'])
+            return Image.fromarray(np.ascontiguousarray(cv2.resize(
+                small, out, interpolation=cv2.INTER_AREA if out[0] < small.shape[1] else cv2.INTER_LINEAR)))
         if isinstance(frame, dict) and frame.get('format') == 'yuv420p':
             out = (int(frame.get('src_width', frame['width']) * scale_x),
                    int(frame.get('src_height', frame['height']) * scale_y))
@@ -2289,12 +2664,24 @@ class OpenGLRenderEngine(BaseRenderEngine):
             # Best-effort; never fail initialization over an icon
             pass
 
+        self._set_gl_attributes()
+
+    def _set_gl_attributes(self):
+        """The context the output window asks for: OpenGL 3.3 core (forward-compatible on
+        macOS), accelerated on Windows, VSync as set. SDL forgets these when its video part
+        is closed (close_window calls pygame.display.quit), so _create_window sets them again
+        before every window: without that a window made again after a show opened or the
+        output went empty got the driver's default context (4.6 Compatibility Profile on the
+        owner's AMD driver, 2026-11-28; Compatibility Profile on Mesa)."""
+        import sys, pygame
         if sys.platform == "win32":
             pygame.display.gl_set_attribute(pygame.GL_ACCELERATED_VISUAL, 1)
 
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+        if sys.platform == "darwin":          # macOS gives core profiles only as forward-compatible
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_FLAGS, pygame.GL_CONTEXT_FORWARD_COMPATIBLE_FLAG)
 
         vsync_val = 1 if self.use_vsync else 0
         pygame.display.gl_set_attribute(pygame.GL_SWAP_CONTROL, vsync_val)
@@ -2460,6 +2847,9 @@ class OpenGLRenderEngine(BaseRenderEngine):
         os.environ['SDL_VIDEO_WINDOW_POS'] = f"{x},{y}"
 
         flags = NOFRAME | DOUBLEBUF | OPENGL
+        if not pygame.display.get_init():
+            pygame.display.init()
+        self._set_gl_attributes()          # close_window's display.quit() reset them
         try:
             # pygame 2 applies vsync to OpenGL windows via SDL_GL_SetSwapInterval.
             self.window = pygame.display.set_mode((w, h), flags, vsync=1 if self.use_vsync else 0)
@@ -2485,6 +2875,11 @@ class OpenGLRenderEngine(BaseRenderEngine):
         # the upload fail with GL_INVALID_OPERATION.
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         glPixelStorei(GL_PACK_ALIGNMENT, 1)
+        if getattr(self, 'frame_lock', False):         # Preferences > Rendering > Frame lock (frame_lock.py)
+            import frame_lock
+            self.frame_lock_state = frame_lock.join()
+            (log.info if self.frame_lock_state[0] != 'unavailable' else log.warning)(
+                f"Frame lock: {self.frame_lock_state[1]}")
 
         # Re-initialize GL resources only if they don't exist
         if not self.shader:
@@ -2498,6 +2893,10 @@ class OpenGLRenderEngine(BaseRenderEngine):
                 log.info("OpenGL context: vendor=%s | renderer=%s | version=%s", vendor, renderer, version)
             except Exception as e:
                 log.warning(f"Could not query OpenGL renderer: {e}")
+            self.s3tc = 'GL_EXT_texture_compression_s3tc' in gl_extensions()
+            GPUVideoPlayerThread.HAP_GPU = self.s3tc       # players already running switch at their next frame
+            log.info("HAP: " + ("DXT textures go to the GPU as they are" if self.s3tc else
+                                "the GPU has no S3TC (DXT) textures; HAP is decoded on the CPU"))
             self.shader = shaders.compileProgram(
                 shaders.compileShader(VERTEX_SHADER, GL_VERTEX_SHADER),
                 shaders.compileShader(FRAGMENT_SHADER, GL_FRAGMENT_SHADER)
@@ -2802,6 +3201,8 @@ class OpenGLRenderEngine(BaseRenderEngine):
             return self.textures[path]['id']
 
         w, h = frame['width'], frame['height']
+        if frame['format'] in ('dxt1', 'dxt5'):
+            return self._update_texture_dxt(path, frame, info)
         if frame['format'] == 'rgba':
             layout = ('rgba', w, h)
             planes = [(frame['rgba'], w, h, GL_RGBA8, GL_RGBA)]
@@ -2835,6 +3236,36 @@ class OpenGLRenderEngine(BaseRenderEngine):
         info['frame'] = frame
         if layout[0] == 'yuv':
             info['color'] = (frame.get('range', 'limited'), frame.get('matrix', 'bt709'))
+        return info['textures'][0]
+
+    DXT_FORMATS = {'dxt1': 0x83F0, 'dxt5': 0x83F3}     # GL_COMPRESSED_RGB(A)_S3TC_DXT1/DXT5_EXT
+
+    def _update_texture_dxt(self, path, frame, info):
+        """A HAP frame's DXT texture uploaded as it is (glCompressedTexImage2D)."""
+        w, h, fmt = frame['width'], frame['height'], frame['format']
+        tw, th = (w + 3) // 4 * 4, (h + 3) // 4 * 4
+        layout = ('dxt', fmt, tw, th)
+        if info is None or info['layout'] != layout:
+            self._delete_video_textures(path)
+            tex = int(glGenTextures(1))
+            glBindTexture(GL_TEXTURE_2D, tex)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+            info = {'layout': layout, 'textures': [tex], 'pbos': None, 'frame': None, 'allocated': False}
+            self.yuv_textures[path] = info
+            self.textures[path] = {'id': tex, 'width': w, 'height': h, 'channels': 4, 'is_yuv': False}
+            self.texture_formats[path] = False
+        # PyOpenGL takes imageSize from the data's length (images.compressedImageFunction).
+        data = np.frombuffer(frame['data'], np.uint8, count=hap.expected_size(fmt, w, h))
+        glBindTexture(GL_TEXTURE_2D, info['textures'][0])
+        if not info['allocated']:
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, self.DXT_FORMATS[fmt], tw, th, 0, data)
+            info['allocated'] = True
+        else:
+            glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tw, th, self.DXT_FORMATS[fmt], data)
+        info['frame'] = frame
         return info['textures'][0]
 
     def _set_yuv_uniforms(self, color):
@@ -3221,8 +3652,12 @@ class OpenGLRenderEngine(BaseRenderEngine):
                     float(lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec))
         clock[2] += 1
         values = {}
+        follow = fx.get('follow') or {}
+        sig = getattr(self, 'mod_signals', None) or {}
         for inp in eff['inputs']:
-            v = isf.clean_value(inp, fx['inputs'].get(inp['NAME'], inp['DEFAULT']))
+            v = fx['inputs'].get(inp['NAME'], inp['DEFAULT'])
+            spec = follow.get(inp['NAME'])
+            v = modulation.value(inp, v, spec, sig) if spec else isf.clean_value(inp, v)
             values[inp['NAME']] = v
             loc = locs.get(inp['NAME'], -1)
             if loc is None or loc < 0:
@@ -3456,12 +3891,15 @@ class OpenGLRenderEngine(BaseRenderEngine):
         transitioning = bool(transition_state and transition_state.get('active'))
         layers_to_draw = []
         mix_weights = None
+        mix_style = None
         if transitioning:
             fa, ta = transition_alphas(transition_state)
-            # Both cues have content: draw each into its own buffer at full
-            # strength and mix (constant brightness). Fading from or to black:
-            # one group, drawn with its fade alpha as before.
-            if transition_state['from'] and transition_state['to'] and self._ensure_mix_program():
+            mix_style = transitions.style_of(transition_state)
+            # Both cues have content (or a wipe, push or iris, also from or to black): draw
+            # each into its own buffer at full strength and mix (constant brightness). Fading
+            # from or to black: one group, drawn with its fade alpha as before.
+            if (mix_style is not None or (transition_state['from'] and transition_state['to'])) \
+                    and self._ensure_mix_program():
                 mix_weights = (fa, ta)
             for group, source, a in (('from', transition_state['from'], fa),
                                      ('to', transition_state['to'], ta)):
@@ -3470,6 +3908,8 @@ class OpenGLRenderEngine(BaseRenderEngine):
                     layer_copy['alpha'] = (1.0 if mix_weights else a) * layer_opacity(layer)
                     layer_copy['transition_group'] = group
                     layers_to_draw.append(layer_copy)
+            for layer in (transition_state.get('over') or {}).values():     # exits, on top (animation.py)
+                layers_to_draw.append(dict(layer, alpha=layer_opacity(layer), transition_group='over'))
         elif layers:
             for layer in layers.values():
                 layer_copy = layer.copy()
@@ -3559,9 +3999,12 @@ class OpenGLRenderEngine(BaseRenderEngine):
             region = self.output_regions.get(screen_idx)
             cw, ch = region[1] if region is not None else (mon.width, mon.height)   # layout size
             out_fx = self.output_effects.get(screen_idx)
+            omask = self.output_masks.get(screen_idx)
+            rot = self.output_region_rot.get(screen_idx, 0.0) if region is not None else 0.0
             pin = corners
+            surfs = self.output_surfaces.get(screen_idx)
             if corners is None and (blend is not None or mesh is not None or region is not None
-                                    or out_fx is not None):
+                                    or out_fx is not None or omask is not None or surfs):
                 corners = output_warp.IDENTITY
             target = None
             if corners is not None and self._ensure_warp_program():
@@ -3595,7 +4038,13 @@ class OpenGLRenderEngine(BaseRenderEngine):
                                 self._draw_layer(key, layer, (cw, ch))
                     glBindFramebuffer(GL_FRAMEBUFFER, final_fb)
                     glViewport(final_vp[0], final_vp[1], cw, ch)
-                    self._draw_mix(a[1], b[1], mix_weights, (final_vp[0], final_vp[1], cw, ch))
+                    self._draw_mix(a[1], b[1], mix_weights, (final_vp[0], final_vp[1], cw, ch), mix_style,
+                                   transitions.progress(transition_state) if mix_style else 0.0)
+                    for layer in sorted((l for l in layers_by_screen.get(screen_idx, [])
+                                         if l.get('transition_group') == 'over'), key=lambda l: l.get('order', 0)):
+                        key = self.source_key(layer) if layer.get('path') else None
+                        if key and texture_ids.get(key):
+                            self._draw_layer(key, layer, (cw, ch))
                     mixed = True
             if mixed:
                 pass
@@ -3606,7 +4055,8 @@ class OpenGLRenderEngine(BaseRenderEngine):
                 for layer in sorted(layers_by_screen.get(screen_idx, []), key=lambda l: l.get('order', 0)):
                     key = self.source_key(layer) if layer.get('path') else None
                     if key and texture_ids.get(key):
-                        if mix_weights is not None:          # mixing buffers unavailable: fade alphas instead
+                        if mix_weights is not None and layer.get('transition_group') in ('from', 'to'):
+                            # mixing buffers unavailable: fade alphas instead
                             w = mix_weights[0] if layer.get('transition_group') == 'from' else mix_weights[1]
                             layer = dict(layer, alpha=layer.get('alpha', 1.0) * w)
                         self._draw_layer(key, layer, (cw, ch))
@@ -3619,16 +4069,133 @@ class OpenGLRenderEngine(BaseRenderEngine):
                         picture = fx_tex
                 glBindFramebuffer(GL_FRAMEBUFFER, 0)
                 glViewport(vp_x, vp_y, mon.width, mon.height)
+                vp = (vp_x, vp_y, mon.width, mon.height)
+                if surfs:                         # several parts of the picture, each pinned (output_surfaces)
+                    for k, (src, srot, scorners, smesh) in enumerate(surfs):
+                        sregion = (src, (cw, ch))
+                        sgeo = self._mesh_geometry((screen_idx, k), smesh, scorners) if smesh is not None else None
+                        if sgeo is not None:
+                            self._draw_meshed(picture, sgeo, vp, blend, sregion, srot, cw / ch, omask)
+                        else:
+                            self._draw_warped(picture, scorners or output_warp.IDENTITY, vp, blend, sregion, srot,
+                                              cw / ch, omask, layered=True)
+                    continue
                 geo = self._mesh_geometry(screen_idx, mesh, pin) if mesh is not None else None
                 if geo is not None:
-                    self._draw_meshed(picture, geo, (vp_x, vp_y, mon.width, mon.height), blend, region)
+                    self._draw_meshed(picture, geo, (vp_x, vp_y, mon.width, mon.height), blend, region, rot,
+                                      cw / ch, omask)
                 else:
-                    self._draw_warped(picture, corners, (vp_x, vp_y, mon.width, mon.height), blend, region)
+                    self._draw_warped(picture, corners, (vp_x, vp_y, mon.width, mon.height), blend, region, rot,
+                                      cw / ch, omask)
 
         if self._preview_request is not None:
             self._capture_preview(self._preview_request, all_screens, min_x, min_y, total_h)
+        if self.output_taps:
+            self._tap_gl(all_screens, min_x, min_y, total_h)
         self._free_unused_fx()
         pygame.display.flip()
+
+    # --- Video outputs (taps), Performance Mode ---------------------------------------------
+    def _tap_gl(self, all_screens, min_x, min_y, total_h):
+        """Copy each tapped display out of the back buffer (before the swap), scaled
+        on the GPU to the tap's size, through two pixel buffers: this frame is read
+        into one while last frame's, now finished, is taken from the other. So a
+        video output is one frame behind the display and never waits for the GPU."""
+        now = time.monotonic()
+        for tid, tap in list(self.output_taps.items()):
+            idx = tap.get('display')
+            if idx not in all_screens or not 0 <= idx < len(self.monitors) or not self._tap_due(tid, tap, now):
+                continue
+            try:
+                self._tap_gl_one(tid, tap, self.monitors[idx], min_x, min_y, total_h, now)
+            except Exception as e:  # noqa: BLE001 - a video output never stops the output
+                log.warning(f"Video output from display {idx}: {e}; stopped")
+                self._forget_tap(tid)
+                self.output_taps.pop(tid, None)
+            finally:
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+                glBindFramebuffer(GL_FRAMEBUFFER, 0)
+
+    def _tap_gl_one(self, tid, tap, mon, min_x, min_y, total_h, now):
+        w, h = (int(v) for v in (tap.get('size') or (mon.width, mon.height)))
+        st = self._tap_state.setdefault(tid, {})
+        if st.get('size') != (w, h):
+            self._delete_tap_gl(st)
+            st['tex'] = self._new_texture(w, h, GL_RGBA8, GL_RGBA)
+            st['fbo'] = int(glGenFramebuffers(1))
+            glBindFramebuffer(GL_FRAMEBUFFER, st['fbo'])
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, st['tex'], 0)
+            if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+                raise RuntimeError("its frame buffer is incomplete")
+            st['pbos'] = [int(b) for b in np.atleast_1d(glGenBuffers(2))]
+            for b in st['pbos']:
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, b)
+                glBufferData(GL_PIXEL_PACK_BUFFER, w * h * 4, None, GL_STREAM_READ)
+            st['pending'] = [None, None]
+            st['cur'] = 0
+            st['size'] = (w, h)
+        vp_x = mon.x - min_x
+        vp_y = total_h - (mon.y - min_y) - mon.height
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0)
+        glReadBuffer(GL_BACK)
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, st['fbo'])
+        glBlitFramebuffer(vp_x, vp_y, vp_x + mon.width, vp_y + mon.height, 0, 0, w, h,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR)
+        cur = st['cur']
+        if st['pending'][cur] is not None:                # never read: the GPU fell behind
+            glDeleteSync(st['pending'][cur][0])
+            st['pending'][cur] = None
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, st['fbo'])
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, st['pbos'][cur])
+        glPixelStorei(GL_PACK_ALIGNMENT, 4)
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, ctypes.c_void_p(0))
+        st['pending'][cur] = (glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), now)
+        other = 1 - cur
+        st['cur'] = other
+        frame = self._tap_gl_take(st, other, w, h)
+        if frame is not None:
+            self._deliver_tap(tap, frame[0], frame[1])
+
+    def _tap_gl_take(self, st, i, w, h, wait=False):
+        """(RGBA array top row first, capture time) from pixel buffer i if its read finished."""
+        pend = st['pending'][i]
+        if pend is None:
+            return None
+        fence, ts = pend
+        r = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000 if wait else 0)
+        if r not in (GL_ALREADY_SIGNALED, GL_CONDITION_SATISFIED):
+            return None
+        glDeleteSync(fence)
+        st['pending'][i] = None
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, st['pbos'][i])
+        data = glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, w * h * 4)
+        arr = np.frombuffer(data.tobytes() if isinstance(data, np.ndarray) else bytes(data), np.uint8)
+        arr = np.ascontiguousarray(arr.reshape(h, w, 4)[::-1])     # GL rows are bottom first
+        arr[..., 3] = 255
+        return arr, ts
+
+    def _delete_tap_gl(self, st):
+        if not self.window:
+            return
+        try:
+            for fence_ts in st.get('pending') or ():
+                if fence_ts is not None:
+                    glDeleteSync(fence_ts[0])
+            if st.get('pbos'):
+                glDeleteBuffers(len(st['pbos']), st['pbos'])
+            if st.get('fbo'):
+                glDeleteFramebuffers(1, [st['fbo']])
+            if st.get('tex'):
+                glDeleteTextures(1, [st['tex']])
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"Freeing a video output's buffers: {e}")
+        for k in ('pending', 'pbos', 'fbo', 'tex', 'size'):
+            st.pop(k, None)
+
+    def _forget_tap(self, tid):
+        st = self._tap_state.pop(tid, None)
+        if st:
+            self._delete_tap_gl(st)
 
     # --- Preview capture --------------------------------------------------------
 
@@ -3722,6 +4289,8 @@ class OpenGLRenderEngine(BaseRenderEngine):
             for pbos in self.pbo_pool.values():
                 glDeleteBuffers(len(pbos), pbos)
             self._delete_preview_target()
+            for st in self._tap_state.values():
+                self._delete_tap_gl(st)
             self._delete_warp_targets()
             self._delete_mesh_geometry()
             self._delete_mix_targets()
@@ -3774,13 +4343,15 @@ class OpenGLRenderEngine(BaseRenderEngine):
         if self.window:                                   # called on the render thread
             for idx in [i for i in self._warp_targets if i not in self.output_warps and i not in self.output_blends
                         and i not in self.output_meshes and i not in self.output_regions
-                        and i not in self.output_effects]:
+                        and i not in self.output_effects and i not in self.output_masks
+                        and i not in getattr(self, 'output_surfaces', {})]:
                 self._delete_warp_targets(idx)
             shown = {('display', i) for i in self.output_effects}
             for key in {k for k, _slot in self._fx_targets if isinstance(k, tuple) and k[0] == 'display'}:
                 if key not in shown:
                     self._fx_forget(key)
-            for idx in [i for i in self._mesh_geo if i not in self.output_meshes]:
+            for idx in [i for i in self._mesh_geo if i not in self.output_meshes
+                        and not (isinstance(i, tuple) and i[0] in self.output_surfaces)]:
                 self._delete_mesh_geometry(idx)
 
     def _delete_warp_targets(self, only=None):
@@ -3841,10 +4412,40 @@ class OpenGLRenderEngine(BaseRenderEngine):
             self._mix_prog = None
             return False
         self._mix_locs = {n: glGetUniformLocation(self._mix_prog, n)
-                          for n in ('outgoing', 'incoming', 'weights', 'viewport')}
+                          for n in ('outgoing', 'incoming', 'weights', 'viewport', 'shapeImage', 'kind', 'side',
+                                    'progress', 'soft')}
         return True
 
-    def _draw_mix(self, tex_from, tex_to, weights, viewport):
+    _MIX_KINDS = {'wipe': 1, 'iris': 2, 'image': 3, 'push': 4}
+
+    def _shape_texture(self, path):
+        """An image wipe's picture as a texture (brightness, bottom row first), or None."""
+        cache = self.__dict__.setdefault('_shape_textures', {})
+        try:
+            key = (path, os.path.getmtime(path))
+        except (OSError, TypeError):
+            return None
+        if key in cache:
+            return cache[key]
+        for old in list(cache):
+            glDeleteTextures(1, [cache.pop(old)])
+        vals = transitions.image_values(path, 1024, 1024)
+        if vals is None:
+            return None
+        data = np.ascontiguousarray((np.flipud(vals) * 255.0 + 0.5).astype(np.uint8))
+        tex = int(glGenTextures(1))
+        glBindTexture(GL_TEXTURE_2D, tex)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, data.shape[1], data.shape[0], 0, GL_RED, GL_UNSIGNED_BYTE, data)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
+        cache[key] = tex
+        return tex
+
+    def _draw_mix(self, tex_from, tex_to, weights, viewport, style=None, progress=0.0):
         glUseProgram(self._mix_prog)
         glDisable(GL_BLEND)
         glActiveTexture(GL_TEXTURE0)
@@ -3855,6 +4456,19 @@ class OpenGLRenderEngine(BaseRenderEngine):
         glUniform1i(self._mix_locs['incoming'], 1)
         glUniform2f(self._mix_locs['weights'], float(weights[0]), float(weights[1]))
         glUniform4f(self._mix_locs['viewport'], *[float(v) for v in viewport])
+        kind = self._MIX_KINDS.get((style or {}).get('kind'), 0)
+        if kind == 3:
+            glActiveTexture(GL_TEXTURE2)          # before it may be made: unit 1 holds the incoming cue
+            shape = self._shape_texture(style.get('image'))
+            if shape is None:
+                kind = 0
+            else:
+                glBindTexture(GL_TEXTURE_2D, shape)
+                glUniform1i(self._mix_locs['shapeImage'], 2)
+        glUniform1i(self._mix_locs['kind'], kind)
+        glUniform1i(self._mix_locs['side'], transitions.SIDES.index(style.get('from', 'left')) if style else 0)
+        glUniform1f(self._mix_locs['progress'], float(progress))
+        glUniform1f(self._mix_locs['soft'], float((style or {}).get('soft', 0.0)))
         glBindVertexArray(self._warp_vao)
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         glActiveTexture(GL_TEXTURE0)
@@ -3893,7 +4507,8 @@ class OpenGLRenderEngine(BaseRenderEngine):
             self._warp_prog = None
             return False
         self._warp_locs = {n: glGetUniformLocation(self._warp_prog, n)
-                           for n in ('picture', 'hinv', 'viewport', 'edges', 'blendShape', 'region')}
+                           for n in ('picture', 'hinv', 'viewport', 'edges', 'blendShape', 'region', 'regionRot',
+                                     'maskTex', 'maskMode', 'layered')}
         quad = np.array([-1, -1, 1, -1, -1, 1, 1, 1], dtype=np.float32)
         self._warp_vao = int(glGenVertexArrays(1))
         self._warp_vbo = int(glGenBuffers(1))
@@ -3909,9 +4524,58 @@ class OpenGLRenderEngine(BaseRenderEngine):
         glBindVertexArray(self.vao if self.vao else 0)
         return True
 
-    def _draw_warped(self, tex, corners, viewport, blend=None, region=None):
+    def _mask_texture(self, mask):
+        """A display's mask picture (output_mask.py) as a texture, top row first, or None."""
+        if not mask:
+            return None
+        cache = self.__dict__.setdefault('_mask_textures', {})
+        arr = output_mask.picture(mask.get('image'))
+        if arr is None:
+            return None
+        key = (mask['image'], id(arr))
+        if key in cache:
+            return cache[key]
+        for old in [k for k in cache if k[0] == mask['image']]:
+            glDeleteTextures(1, [cache.pop(old)])
+        tex = int(glGenTextures(1))
+        glBindTexture(GL_TEXTURE_2D, tex)
+        for pname, val in ((GL_TEXTURE_MIN_FILTER, GL_LINEAR), (GL_TEXTURE_MAG_FILTER, GL_LINEAR),
+                           (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)):
+            glTexParameteri(GL_TEXTURE_2D, pname, val)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, arr.shape[1], arr.shape[0], 0, GL_RED, GL_UNSIGNED_BYTE,
+                     np.ascontiguousarray(arr))
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
+        cache[key] = tex
+        return tex
+
+    def _set_map_uniforms(self, locs, region, rotation=0.0, aspect=1.0, mask=None, layered=None):
+        """The uniforms the warp and mesh passes share: the part of the picture shown (turned
+        `rotation` degrees, on a picture `aspect` wide per unit of height) and the mask."""
+        glUniform4f(locs['region'], *[float(v) for v in self._region_uniform(region)])
+        a = math.radians(float(rotation or 0.0))
+        glUniform3f(locs['regionRot'], math.cos(a), math.sin(a), float(aspect or 1.0))
+        mode = 0
+        if mask:
+            # The mask's unit first: a texture made now is bound where it is made, and unit 0
+            # holds the picture (the first frame with a new mask drew the mask instead; a still
+            # cue then kept that frame: owner's PC, 2026-11-28).
+            glActiveTexture(GL_TEXTURE1)
+            tex = self._mask_texture(mask)
+            if tex is not None:
+                glBindTexture(GL_TEXTURE_2D, tex)
+                glUniform1i(locs['maskTex'], 1)
+                mode = 2 if mask.get('invert') else 1
+            glActiveTexture(GL_TEXTURE0)
+        glUniform1i(locs['maskMode'], mode)
+        if layered is not None and locs.get('layered', -1) != -1:
+            glUniform1i(locs['layered'], 1 if layered else 0)
+
+    def _draw_warped(self, tex, corners, viewport, blend=None, region=None, rotation=0.0, aspect=1.0,
+                     mask=None, layered=False):
         """Draw the monitor's picture (tex) into the bound default framebuffer's
-        viewport through the corner pin and the edge blend."""
+        viewport through the corner pin and the edge blend (and the display's mask;
+        `layered`: one surface of several, nothing drawn outside it)."""
         glUseProgram(self._warp_prog)
         b = blend or (0.0, 0.0, 0.0, 0.0, edge_blend.DEFAULT_CURVE, edge_blend.DEFAULT_GAMMA)
         glUniform4f(self._warp_locs['edges'], *[float(v) for v in b[:4]])
@@ -3922,7 +4586,7 @@ class OpenGLRenderEngine(BaseRenderEngine):
         glUniform1i(self._warp_locs['picture'], 0)
         glUniformMatrix3fv(self._warp_locs['hinv'], 1, GL_TRUE, output_warp.inverse(corners).astype(np.float32))
         glUniform4f(self._warp_locs['viewport'], *[float(v) for v in viewport])
-        glUniform4f(self._warp_locs['region'], *[float(v) for v in self._region_uniform(region)])
+        self._set_map_uniforms(self._warp_locs, region, rotation, aspect, mask, layered)
         glBindVertexArray(self._warp_vao)
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         glEnable(GL_BLEND)
@@ -3943,7 +4607,8 @@ class OpenGLRenderEngine(BaseRenderEngine):
             self._mesh_prog = None
             return False
         self._mesh_locs = {n: glGetUniformLocation(self._mesh_prog, n)
-                           for n in ('picture', 'viewport', 'edges', 'blendShape', 'region')}
+                           for n in ('picture', 'viewport', 'edges', 'blendShape', 'region', 'regionRot',
+                                     'maskTex', 'maskMode')}
         return True
 
     def _delete_mesh_geometry(self, only=None):
@@ -3986,7 +4651,7 @@ class OpenGLRenderEngine(BaseRenderEngine):
         self._mesh_geo[idx] = (key, geo)
         return geo
 
-    def _draw_meshed(self, tex, geo, viewport, blend=None, region=None):
+    def _draw_meshed(self, tex, geo, viewport, blend=None, region=None, rotation=0.0, aspect=1.0, mask=None):
         """Draw the monitor's picture (tex) into the bound default framebuffer's
         viewport on its mesh (already through the pin), with the edge blend.
         The window was cleared to black, so the area outside the mesh is black."""
@@ -3999,7 +4664,7 @@ class OpenGLRenderEngine(BaseRenderEngine):
         glBindTexture(GL_TEXTURE_2D, tex)
         glUniform1i(self._mesh_locs['picture'], 0)
         glUniform4f(self._mesh_locs['viewport'], *[float(v) for v in viewport])
-        glUniform4f(self._mesh_locs['region'], *[float(v) for v in self._region_uniform(region)])
+        self._set_map_uniforms(self._mesh_locs, region, rotation, aspect, mask)
         glBindVertexArray(geo[0])
         glDrawArrays(GL_TRIANGLES, 0, geo[2])
         glEnable(GL_BLEND)
@@ -4378,7 +5043,35 @@ class PygameRenderEngine(BaseRenderEngine):
         return sf
 
 
-    def get_transition_frame(self, from_surf, to_surf, progress, alphas=None):
+    def _with_over(self, surface, over, dims):
+        """Layers leaving with an exit (animation.py) drawn on top of a transition's frame."""
+        if not over:
+            return surface
+        top = self._render_layers_to_surface(over, dims)
+        if top is None:
+            return surface
+        if surface is None:
+            return top
+        surface = surface.copy()
+        surface.blit(top, (0, 0))
+        return surface
+
+    def _styled_transition_frame(self, from_surf, to_surf, style, p):
+        """A wipe, push, iris or image wipe of two cue frames (transitions.py), each over black."""
+        size = (from_surf or to_surf).get_size()
+
+        def rgb(surf):
+            base = pygame.Surface(size)
+            base.fill((0, 0, 0))
+            if surf is not None:
+                base.blit(surf, (0, 0))
+            return np.frombuffer(pygame.image.tobytes(base, 'RGB'), np.uint8).reshape(size[1], size[0], 3)
+        out = transitions.compose_u8(rgb(from_surf), rgb(to_surf), style, p)
+        frame = pygame.Surface(size, SRCALPHA)           # like the fades' frames
+        frame.blit(pygame.image.frombuffer(np.ascontiguousarray(out).tobytes(), size, 'RGB'), (0, 0))
+        return frame
+
+    def get_transition_frame(self, from_surf, to_surf, progress, alphas=None, transition_state=None):
         """Blend two cue frames for a transition (`alphas` = (outgoing,
         incoming) opacity, see transition_alphas; default a straight fade).
 
@@ -4390,6 +5083,9 @@ class PygameRenderEngine(BaseRenderEngine):
         until the end. Dip to Black has one cue at a time."""
         if not from_surf and not to_surf:
             return None
+        style = transitions.style_of(transition_state) if transition_state else None
+        if style is not None:
+            return self._styled_transition_frame(from_surf, to_surf, style, transitions.progress(transition_state))
         size = (from_surf or to_surf).get_size()
         fa, ta = alphas if alphas is not None else (1.0 - progress, progress)
         base = pygame.Surface(size, SRCALPHA)
@@ -4413,9 +5109,10 @@ class PygameRenderEngine(BaseRenderEngine):
         return base
         
     def _on_warps_changed(self):
-        for idx in [i for i in self._mesh_maps if i not in self.output_meshes]:
+        surfaced = lambda i: isinstance(i, tuple) and i[0] in self.output_surfaces   # noqa: E731
+        for idx in [i for i in self._mesh_maps if i not in self.output_meshes and not surfaced(i)]:
             self._mesh_maps.pop(idx, None)
-        for idx in [i for i in self._pin_maps if i not in self.output_warps]:
+        for idx in [i for i in self._pin_maps if i not in self.output_warps and not surfaced(i)]:
             self._pin_maps.pop(idx, None)
         if self.output_regions != getattr(self, '_regions_seen', {}):
             self._regions_seen = dict(self.output_regions)
@@ -4496,6 +5193,9 @@ class PygameRenderEngine(BaseRenderEngine):
         (x0, y0, x1, y1), _ = region
         mon = self.monitors[monitor_idx]
         sw, sh = surface.get_size()
+        rot = self.output_region_rot.get(monitor_idx, 0.0)
+        if rot:                                   # a turned slice: its part of the canvas, upright
+            return self._turned_region(surface, (x0, y0, x1, y1), rot, (mon.width, mon.height))
         rect = pygame.Rect(int(round(x0 * sw)), int(round(y0 * sh)), 0, 0)
         rect.width = max(1, min(sw - rect.x, int(round((x1 - x0) * sw))))
         rect.height = max(1, min(sh - rect.y, int(round((y1 - y0) * sh))))
@@ -4507,6 +5207,66 @@ class PygameRenderEngine(BaseRenderEngine):
             return pygame.transform.smoothscale(part.convert_alpha() if part.get_bitsize() != 32 else part,
                                                 (mon.width, mon.height))
         return part.copy()
+
+    def _surfaces_surface(self, surface, idx, surfs, blend, omask):
+        """The display's surfaces (output_surfaces.py): each part of the picture, turned, then
+        through its own pin or mesh, drawn in order over black; then the blend and mask."""
+        import cv2
+        mon = self.monitors[idx]
+        W, H = mon.width, mon.height
+        try:
+            out = np.zeros((H, W, 4), np.uint8)
+            out[..., 3] = 255
+            for k, (src, rot, corners, mesh) in enumerate(surfs):
+                part = self._turned_region(surface, src, rot, (W, H), as_array=True)
+                part[..., 3] = 255                            # coverage: what the warp leaves at 0 is outside
+                if mesh is not None:
+                    maps = self._mesh_maps_for((idx, k), mesh, corners, W, H)
+                    if maps is None:
+                        continue
+                    part = cv2.remap(part, maps[0], maps[1], interpolation=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+                elif corners is not None:
+                    pin = self._pin_maps_for((idx, k), corners, W, H)
+                    if pin is not None:
+                        part = cv2.remap(part, pin[0], pin[1], interpolation=cv2.INTER_LINEAR,
+                                         borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+                    else:
+                        m = output_warp.pixel_matrix(corners, W, H)
+                        part = cv2.warpPerspective(part, m, (W, H), flags=cv2.INTER_LINEAR,
+                                                   borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+                a = part[..., 3:4].astype(np.float32) / 255.0
+                out[..., :3] = (part[..., :3] * a + out[..., :3] * (1.0 - a) + 0.5).astype(np.uint8)
+            if blend is not None:
+                out = edge_blend.apply(np.ascontiguousarray(out), blend)
+            if omask is not None:
+                out = output_mask.apply(out, omask)
+            return pygame.image.frombuffer(np.ascontiguousarray(out), (W, H), "BGRA")
+        except Exception:  # noqa: BLE001 - never lose the output over a warp
+            log.exception("Surfaces failed; drawing this frame unwarped")
+            return surface
+
+    def _turned_region(self, surface, rect, rotation, size, as_array=False):
+        """The canvas's rectangle `rect` (0..1) turned `rotation` degrees clockwise about its
+        middle, drawn upright at `size` (the GL warp pass's regionPoint, in canvas pixels)."""
+        import cv2
+        x0, y0, x1, y1 = rect
+        sw, sh = surface.get_size()
+        W, H = size
+        rw, rh = (x1 - x0) * sw, (y1 - y0) * sh
+        a = math.radians(rotation)
+        R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+        RS = R @ np.diag([rw / W, rh / H])
+        c = np.array([(x0 + x1) / 2 * sw, (y0 + y1) / 2 * sh])
+        off = c + RS @ np.array([0.5 - W / 2, 0.5 - H / 2]) - 0.5
+        M = np.hstack([RS, off[:, None]]).astype(np.float64)
+        arr = self._bgra_pixels(surface)
+        out = cv2.warpAffine(arr, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                             borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 255))
+        del arr
+        if as_array:
+            return out
+        return pygame.image.frombuffer(np.ascontiguousarray(out), (W, H), "BGRA")
 
     @staticmethod
     def _bgra_pixels(surface):
@@ -4531,9 +5291,13 @@ class PygameRenderEngine(BaseRenderEngine):
         corners = self.output_warps.get(monitor_idx)
         blend = self.output_blends.get(monitor_idx)
         mesh = self.output_meshes.get(monitor_idx)
+        omask = self.output_masks.get(monitor_idx)
+        surfs = self.output_surfaces.get(monitor_idx)
+        if surfs and surface is not None and 0 <= monitor_idx < len(self.monitors):
+            return self._surfaces_surface(surface, monitor_idx, surfs, blend, omask)
         if surface is not None:
             surface = self._region_surface(surface, monitor_idx)
-        if (corners is None and blend is None and mesh is None) or surface is None:
+        if (corners is None and blend is None and mesh is None and omask is None) or surface is None:
             return surface
         try:
             # BGRA: pygame's own byte order for a surface with alpha (ARGB8888), so the
@@ -4554,6 +5318,8 @@ class PygameRenderEngine(BaseRenderEngine):
                 out = arr
             if blend is not None:
                 out = edge_blend.apply(np.ascontiguousarray(out), blend)
+            if omask is not None:
+                out = output_mask.apply(out, omask)          # last, in the projector's own coordinates
             if out is arr:
                 out = arr.copy()      # never hand out the source surface's own memory
             del arr                   # unlocks the source surface (a view of it locks it)
@@ -4639,8 +5405,11 @@ class PygameRenderEngine(BaseRenderEngine):
             if not use_static_cache:
                 if transition_state and transition_state.get('active'):
                     # Handle transition rendering (existing code)
-                    from_has_video = self._layers_contain_video(transition_state['from'])
-                    to_has_video = self._layers_contain_video(transition_state['to'])
+                    # Animated layers change every frame like a video: not cached either.
+                    from_has_video = self._layers_contain_video(transition_state['from']) or any(
+                        l.get('anim') for l in transition_state['from'].values())
+                    to_has_video = self._layers_contain_video(transition_state['to']) or any(
+                        l.get('anim') for l in transition_state['to'].values())
                     
                     # Use transition cache for static content
                     if from_has_video:
@@ -4662,7 +5431,8 @@ class PygameRenderEngine(BaseRenderEngine):
                         to_surface = self.transition_cache['to_surface']
                     
                     final_surface = self.get_transition_frame(from_surface, to_surface, transition_state['progress'],
-                                                              transition_alphas(transition_state))
+                                                              transition_alphas(transition_state), transition_state)
+                    final_surface = self._with_over(final_surface, transition_state.get('over'), dims)
                 else:
                     # Clear transition cache if not transitioning
                     if self.transition_cache.get('from_cache_key') is not None or self.transition_cache.get('to_cache_key') is not None:
@@ -4679,6 +5449,8 @@ class PygameRenderEngine(BaseRenderEngine):
             self.window.fill((0, 0, 0))
             if final_surface:
                 self.window.blit(self._warp_surface(final_surface, target_monitor), (0, 0))
+            if self.output_taps:
+                self._tap_pygame({target_monitor: (0, 0) + tuple(self.window.get_size())})
             pygame.display.flip()
             return
 
@@ -4725,7 +5497,10 @@ class PygameRenderEngine(BaseRenderEngine):
                 from_surf = self._render_layers_to_surface(layers_from, dims)
                 to_surf = self._render_layers_to_surface(layers_to, dims)
                 final_surface = self.get_transition_frame(from_surf, to_surf, transition_state['progress'],
-                                                          transition_alphas(transition_state))
+                                                          transition_alphas(transition_state), transition_state)
+                over = {k: v for k, v in (transition_state.get('over') or {}).items()
+                        if screen_idx in v.get('screens', [])}
+                final_surface = self._with_over(final_surface, over, dims)
             else:
                 # Check for static cue caching per screen
                 screen_layers = layers_by_screen.get(screen_idx, [])
@@ -4760,4 +5535,7 @@ class PygameRenderEngine(BaseRenderEngine):
             if final_surface:
                 self.window.blit(self._warp_surface(final_surface, screen_idx), blit_pos)
 
+        if self.output_taps:
+            self._tap_pygame({s: (self.monitors[s].x - min_x, self.monitors[s].y - min_y,
+                                  self.monitors[s].width, self.monitors[s].height) for s in all_screens})
         pygame.display.flip()

@@ -1293,8 +1293,332 @@ def scenario_all_builtin_effects(fx):
     return res
 
 
+def scenario_output_taps(fx):
+    """Video outputs: the display copied out after each frame, at its own size and
+    scaled, top row first, through the double-buffered readback (one frame late)."""
+    eng = make_engine()
+    mon = eng.monitors[0]
+    got = {"full": [], "small": []}
+    eng.set_output_taps({
+        "full": {"display": 0, "size": None, "fps": None, "deliver": lambda f, t: got["full"].append((f, t))},
+        "small": {"display": 0, "size": (320, 180), "fps": None,
+                  "deliver": lambda f, t: got["small"].append((f, t))},
+        "other": {"display": 5, "size": None, "fps": None, "deliver": lambda f, t: got.setdefault("x", [])},
+    })
+    # red video over the whole display, a green image at the top-left corner
+    L = {0: layer(fx["red_709"], 0, scale=mon.width / 640.0),
+         1: layer(fx["green_png"], 1, x=100 / mon.width, y=75 / mon.height)}
+    eng.update_layers(L)
+    settle(eng, L, n=30)
+    full, ts = got["full"][-1]
+    small, _ = got["small"][-1]
+    res = {"full_n": len(got["full"]), "small_n": len(got["small"]), "other": "x" in got,
+           "full_shape": list(full.shape), "small_shape": list(small.shape),
+           "full_top_left": [int(v) for v in full[20, 20, :4]], "full_bottom_right":
+               [int(v) for v in full[-20, -20, :4]],
+           "small_top_left": [int(v) for v in small[5, 5, :3]], "small_center": [int(v) for v in small[90, 160, :3]],
+           "monotonic": all(b[1] >= a[1] for a, b in zip(got["full"], got["full"][1:])),
+           "states": len(eng._tap_state)}
+    eng.set_output_taps({"small": eng.output_taps["small"]})
+    eng.render(L, target_monitor=0, transition_state={"active": False})
+    res["after_removal"] = sorted(eng._tap_state)
+    eng.set_output_taps({"lim": {"display": 0, "size": (64, 36), "fps": 5,
+                                 "deliver": lambda f, t: got.setdefault("lim", []).append(t)}})
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 1.0:
+        eng.render(L, target_monitor=0, transition_state={"active": False})
+        time.sleep(0.01)
+    res["limited_n"] = len(got.get("lim", []))
+    import frame_lock
+    res["frame_lock"] = frame_lock.join()[0]          # Mesa has no swap groups: must say so, not fail
+    eng.clear()
+    return res
+
+
+def scenario_layer_on_two_displays(fx):
+    """Multiple mode › Also on: one layer with screens [0, 1] is drawn on both displays,
+    each with its own corner pin (display 1 pinned to its left half)."""
+    from types import SimpleNamespace
+    eng = make_engine()
+    eng.monitors = [SimpleNamespace(x=0, y=0, width=960, height=1080, name="A"),
+                    SimpleNamespace(x=960, y=0, width=960, height=1080, name="B")]
+    L = {0: layer(fx["red_709"], 0, scale=1080 / 360.0, screens=(0, 1))}
+    eng.update_layers(L)
+    eng.set_output_warps({1: [[0, 0], [0.5, 0], [0.5, 1], [0, 1]]})
+    for _ in range(25):
+        eng.render(L, target_monitor=None, transition_state={"active": False}, all_assigned_screens=[0, 1])
+        time.sleep(0.02)
+    img = LAST["img"]
+    res = {"size": list(img.size), "a": px(img, 480, 540), "b_left": px(img, 960 + 200, 540),
+           "b_right": px(img, 960 + 800, 540)}
+    eng.clear()
+    return res
+
+
+def scenario_window_made_again(fx):
+    """The output window made again after close_window (which quits SDL's video part, so SDL
+    forgets the context attributes) still gets the OpenGL 3.3 core context asked for, and
+    draws. On the owner's PC such windows were 4.6 Compatibility Profile (2026-11-28)."""
+    from types import SimpleNamespace
+    eng = make_engine()
+
+    def show(w, h):
+        eng.monitors = [SimpleNamespace(x=0, y=0, width=w, height=h, name="A")]
+        L = {0: layer(fx["red_709"], 0, scale=h / 360.0)}
+        eng.update_layers(L)
+        for _ in range(25):
+            eng.render(L, target_monitor=0, transition_state={"active": False})
+            time.sleep(0.02)
+        from OpenGL.GL import glGetIntegerv, GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_CORE_PROFILE_BIT
+        core = bool(int(glGetIntegerv(GL_CONTEXT_PROFILE_MASK)) & GL_CONTEXT_CORE_PROFILE_BIT)
+        return {"core": core, "version": glGetString(GL_VERSION).decode(errors="replace")}
+
+    first = show(640, 360)
+    eng.close_window()
+    second = show(800, 450)
+    img = LAST["img"]
+    res = {"first": first, "second": second, "gl_info": (eng.gl_info or {}).get("version", ""),
+           "size": list(img.size), "center": px(img, 400, 225)}       # gl_info: the context's own words
+    eng.clear()
+    return res
+
+
+def scenario_hap(fx):
+    """HAP clips in Performance Mode: Hap (DXT1) and Hap Alpha (DXT5) textures go to the GPU
+    as they are; Hap Q is decoded by FFmpeg. Four quarters: red, green / blue, white at half alpha."""
+    eng = make_engine()
+    mon = eng.monitors[0]
+    res = {}
+    for key in ("hap_dxt1", "hap_alpha", "hap_q"):
+        if key not in fx:
+            continue
+        L = {0: layer(fx["green_png"], 0, scale=mon.width / 200.0),
+             1: layer(fx[key], 1, scale=mon.width / 320.0)}
+        eng.update_layers(L)
+        img = settle(eng, L)
+        player = next((p["player"] for p in eng.active_players.values() if p.get("type") == "gpu_queue"), None)
+        w, h = img.size
+        res[key] = {"hap_gpu": bool(getattr(player, "hap_gpu", False)),
+                    "tl": px(img, w * 0.25, h * 0.25), "tr": px(img, w * 0.75, h * 0.25),
+                    "bl": px(img, w * 0.25, h * 0.75), "br": px(img, w * 0.75, h * 0.75),
+                    "layout": list((eng.yuv_textures.get(fx[key]) or {}).get("layout") or [])[:2],
+                    "texture": {k: v for k, v in (eng.textures.get(fx[key]) or {}).items() if k != "id"}}
+        # The CPU preview of the same frame (Multiple mode composes it on the CPU)
+        prev = eng.render_layers_to_image(L, (320, 180))
+        res[key]["preview_tl"] = px(prev, 80, 45)
+        res[key]["preview_br"] = px(prev, 240, 135)
+        eng.update_layers({})
+    res["s3tc"] = bool(getattr(eng, "s3tc", False))
+    eng.clear()
+    return res
+
+
+def scenario_layer_animation(fx):
+    """Animated layers as the render thread hands them over (animation.apply): a fly drawn at
+    two moments (not a cached still), a wipe half way, and an exit on top of a crossfade."""
+    import tempfile
+    import animation
+    d = tempfile.mkdtemp()
+    paths = {}
+    for name, rgb in (("blue", (0, 0, 255)), ("green", (0, 255, 0))):
+        paths[name] = os.path.join(d, name + ".png")
+        Image.new("RGBA", (192, 108), rgb + (255,)).save(paths[name])
+    eng = make_engine()
+    red = {"path": fx["red_png"], "screens": [0], "order": 0, "act": 1,
+           "position": {"x": 0.5, "y": 0.5, "scale_x": 2.0, "scale_y": 2.0, "rotation": 0}, "opacity": 1.0}
+    ext = [800 / 1920 / 2, 600 / 1080 / 2]
+    res = {}
+    fly = dict(red, anim={"in": {"type": "fly", "from": "left", "duration": 1, "ease": "linear"}})
+    for key, t in (("fly_mid", 0.5), ("fly_end", 1.0)):
+        L = {0: animation.apply(fly, t, extent=ext)}
+        img = settle(eng, L, n=3)
+        res[key] = {"x270": px(img, 270, 540), "x960": px(img, 960, 540), "x1300": px(img, 1300, 540)}
+    wipe = dict(red, anim={"in": {"type": "wipe", "from": "left", "duration": 1, "ease": "linear"}})
+    img = settle(eng, {0: animation.apply(wipe, 0.5)}, n=3)
+    res["wipe_mid"] = {"x600": px(img, 600, 540), "x1300": px(img, 1300, 540)}
+    big = {"x": 0.5, "y": 0.5, "scale_x": 10.0, "scale_y": 10.0, "rotation": 0}
+    ts = {"active": True, "progress": 0.5, "curve": "linear",
+          "from": {0: {"path": paths["blue"], "screens": [0], "order": 0, "position": big}},
+          "to": {0: {"path": paths["green"], "screens": [0], "order": 0, "position": big}},
+          "over": {"exit0": dict(red, order=10000, position=dict(red["position"], scale_x=0.5, scale_y=0.5))}}
+    for _ in range(3):
+        eng.render({}, target_monitor=0, transition_state=ts)
+    img = LAST["img"]
+    res["over"] = {"center": px(img, 960, 540), "corner": px(img, 100, 100)}
+    eng.clear()
+    return res
+
+
+def scenario_transition_styles(fx):
+    """Wipe, Push, Iris and Image Wipe between a blue and a green cue half way (mix shader)."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    paths = {}
+    for name, rgb in (("blue", (0, 0, 255)), ("green", (0, 255, 0))):
+        paths[name] = os.path.join(d, name + ".png")
+        Image.new("RGBA", (192, 108), rgb + (255,)).save(paths[name])
+    ramp = Image.linear_gradient("L").rotate(90, expand=True)           # dark on the left, light on the right
+    paths["ramp"] = os.path.join(d, "ramp.png")
+    ramp.save(paths["ramp"])
+    eng = make_engine()
+    big = {"x": 0.5, "y": 0.5, "scale_x": 10.0, "scale_y": 10.0, "rotation": 0}
+    frm = {0: {"path": paths["blue"], "screens": [0], "order": 0, "position": big}}
+    to = {0: {"path": paths["green"], "screens": [0], "order": 0, "position": big}}
+    spots = {"left": (200, 540), "right": (1720, 540), "top": (960, 100), "bottom": (960, 980),
+             "center": (960, 540), "corner": (60, 60)}
+    res = {}
+    for name, style, p in (("wipe_left", {"kind": "wipe", "from": "left", "soft": 0.05}, 0.5),
+                           ("wipe_top", {"kind": "wipe", "from": "top", "soft": 0.05}, 0.5),
+                           ("push_right", {"kind": "push", "from": "right", "soft": 0.0}, 0.5),
+                           ("push_top", {"kind": "push", "from": "top", "soft": 0.0}, 0.3),
+                           ("iris", {"kind": "iris", "from": "left", "soft": 0.05}, 0.5),
+                           ("image", {"kind": "image", "from": "left", "soft": 0.05, "image": paths["ramp"]}, 0.5),
+                           ("image_missing", {"kind": "image", "from": "left", "soft": 0.05,
+                                              "image": os.path.join(d, "none.png")}, 0.5)):
+        ts = {"active": True, "progress": p, "curve": "linear", "from": frm, "to": to, "style": style}
+        for _ in range(3):
+            eng.render({}, target_monitor=0, transition_state=ts)
+        img = LAST["img"]
+        res[name] = {k: px(img, *xy) for k, xy in spots.items()}
+    ts = {"active": True, "progress": 0.5, "curve": "linear", "from": {}, "to": to,
+          "style": {"kind": "wipe", "from": "left", "soft": 0.05}}
+    for _ in range(3):
+        eng.render({}, target_monitor=0, transition_state=ts)
+    res["wipe_from_black"] = {k: px(LAST["img"], *xy) for k, xy in spots.items()}
+    # The very first frame of an Image Wipe with a picture not used before (its texture is made then)
+    paths["ramp2"] = os.path.join(d, "ramp2.png")
+    ramp.save(paths["ramp2"])
+    ts = {"active": True, "progress": 0.5, "curve": "linear", "from": frm, "to": to,
+          "style": {"kind": "image", "from": "left", "soft": 0.05, "image": paths["ramp2"]}}
+    eng.render({}, target_monitor=0, transition_state=ts)
+    res["image_first_frame"] = {k: px(LAST["img"], *xy) for k, xy in spots.items()}
+    eng.clear()
+    return res
+
+
+def scenario_mapping(fx):
+    """Group F: a display's mask picture, a slice turned 90 degrees, and two surfaces that swap
+    the halves of the picture."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    p = {}
+    for name, size, rgb in (("red_half", (1920, 960), (255, 0, 0)), ("blue_half", (1920, 960), (0, 0, 255)),
+                            ("red_left", (960, 1080), (255, 0, 0)), ("green_right", (960, 1080), (0, 255, 0))):
+        p[name] = os.path.join(d, name + ".png")
+        Image.new("RGBA", size, rgb + (255,)).save(p[name])
+    mask = Image.new("L", (64, 36), 0)
+    mask.paste(255, (32, 0, 64, 36))                       # right half shows
+    p["mask"] = os.path.join(d, "mask.png")
+    mask.save(p["mask"])
+    eng = make_engine()
+    res = {}
+    halves = {0: {"path": p["red_left"], "screens": [0], "order": 0,
+                  "position": {"x": 0.25, "y": 0.5, "scale_x": 1.0, "scale_y": 1.0, "rotation": 0}},
+              1: {"path": p["green_right"], "screens": [0], "order": 1,
+                  "position": {"x": 0.75, "y": 0.5, "scale_x": 1.0, "scale_y": 1.0, "rotation": 0}}}
+    eng.update_layers(halves)
+    settle(eng, halves, n=3)
+    # The very first frame with a new mask picture (a still cue is not drawn again after it)
+    eng.set_output_masks({0: {"image": p["mask"]}})
+    eng.render(halves, target_monitor=0, transition_state={"active": False})
+    img = LAST["img"]
+    res["mask_first_frame"] = {"left": px(img, 300, 540), "right": px(img, 1600, 540)}
+    img = settle(eng, halves, n=3)
+    res["mask"] = {"left": px(img, 300, 540), "right": px(img, 1600, 540)}
+    eng.set_output_masks({0: {"image": p["mask"], "invert": True}})
+    img = settle(eng, halves, n=3)
+    res["mask_inverted"] = {"left": px(img, 300, 540), "right": px(img, 1600, 540)}
+    eng.set_output_masks({})
+    eng.set_output_surfaces({0: [{"name": "A", "source": [0, 0, 0.5, 1],
+                                  "corners": [[0.5, 0], [1, 0], [1, 1], [0.5, 1]]},
+                                 {"name": "B", "source": [0.5, 0, 1, 1],
+                                  "corners": [[0, 0], [0.5, 0], [0.5, 1], [0, 1]]}]})
+    img = settle(eng, halves, n=3)
+    res["surfaces"] = {"left": px(img, 300, 540), "right": px(img, 1600, 540)}
+    eng.set_output_surfaces({0: [{"name": "A", "source": [0, 0, 0.5, 1],
+                                  "corners": [[0.5, 0], [1, 0], [1, 1], [0.5, 1]]}]})
+    img = settle(eng, halves, n=3)
+    res["one_surface"] = {"left": px(img, 300, 540), "right": px(img, 1600, 540)}
+    eng.set_output_surfaces({})
+    eng.update_layers({})
+    canvas = {0: {"path": p["red_half"], "screens": [0], "order": 0,
+                  "position": {"x": 0.5, "y": 0.25, "scale_x": 1.0, "scale_y": 1.0, "rotation": 0}},
+              1: {"path": p["blue_half"], "screens": [0], "order": 1,
+                  "position": {"x": 0.5, "y": 0.75, "scale_x": 1.0, "scale_y": 1.0, "rotation": 0}}}
+    eng.update_layers(canvas)
+    for name, rot in (("slice", 0), ("slice_turned", 90)):
+        eng.set_output_regions({0: {"rect": [0, 420 / 1920, 1, 1500 / 1920], "canvas": [1920, 1920],
+                                    "rotation": rot}})
+        img = settle(eng, canvas, n=3)
+        res[name] = {"left": px(img, 100, 540), "right": px(img, 1820, 540), "top": px(img, 960, 100),
+                     "bottom": px(img, 960, 980)}
+    eng.clear()
+    return res
+
+
+def scenario_effect_follow(fx):
+    """Effect inputs that follow a signal (modulation.py): Invert's amount resting at 0
+    and following Bass by +100% (then resting at 1 and following by -50%), at signals 0,
+    0.5 and 1; Mirror's list input stepping with the beat; a display's effect."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    solid, split = os.path.join(d, "solid.png"), os.path.join(d, "split.png")
+    Image.new("RGBA", (200, 150), (200, 100, 50, 255)).save(solid)
+    im = Image.new("RGBA", (200, 150), (0, 0, 255, 255))
+    im.paste((255, 0, 0, 255), (0, 0, 200, 75))
+    im.save(split)
+    eng = make_engine()
+    mon = eng.monitors[0]
+    sc = mon.width / 200.0 * 1.1
+    res = {}
+
+    def mid(img):
+        return px(img, img.width / 2, img.height / 2)
+
+    def shot(path, effect, sig):
+        eng.mod_signals = dict(sig)
+        L = {0: dict(layer(path, 0, scale=sc), effects=[effect])}
+        eng.update_layers(L)
+        return settle(eng, L, n=3)
+
+    up = {"name": "Invert.fs", "inputs": {"amount": 0.0}, "follow": {"amount": {"source": "bass", "depth": 1.0}}}
+    down = {"name": "Invert.fs", "inputs": {"amount": 1.0}, "follow": {"amount": {"source": "bass", "depth": -0.5}}}
+    res["up"] = {str(b): mid(shot(solid, up, {"bass": b})) for b in (0.0, 0.5, 1.0)}
+    res["down"] = {str(b): mid(shot(solid, down, {"bass": b})) for b in (0.0, 1.0)}
+    res["no_signals"] = mid(shot(solid, up, {}))
+    # Mirror's direction is a list (0 left, 1 right, 2 top, 3 bottom): resting at 2, +34% of
+    # its steps at beat 1 is one step on (3: the bottom half everywhere).
+    mirror = {"name": "Mirror.fs", "inputs": {"direction": 2},
+              "follow": {"direction": {"source": "beat", "depth": 0.34}}}
+    for b in (0.0, 1.0):
+        img = shot(split, mirror, {"beat": b})
+        res[f"mirror_beat_{b:g}"] = [px(img, img.width / 2, img.height * 0.25),
+                                     px(img, img.width / 2, img.height * 0.75)]
+    # A display's effect
+    full = {"x": 0.5, "y": 0.5, "scale_x": mon.width / 200.0, "scale_y": mon.height / 150.0, "rotation": 0}
+    eng.set_output_effects({0: [up]})
+    res["display_moving"] = bool(eng.output_effects_moving)
+    for b in (0.0, 1.0):
+        eng.mod_signals = {"bass": b}
+        L = {0: dict(layer(solid, 0), position=dict(full))}
+        eng.update_layers(L)
+        img = settle(eng, L, n=3).convert("RGB")
+        res[f"display_bass_{b:g}"] = mid(img)
+    eng.set_output_effects({})
+    eng.clear()
+    return res
+
+
 SCENARIOS = {
+    "effect_follow": scenario_effect_follow,
+    "mapping": scenario_mapping,
+    "transition_styles": scenario_transition_styles,
+    "layer_animation": scenario_layer_animation,
+    "hap": scenario_hap,
+    "layer_on_two_displays": scenario_layer_on_two_displays,
+    "output_taps": scenario_output_taps,
     "all_builtin_effects": scenario_all_builtin_effects,
+    "window_made_again": scenario_window_made_again,
     "decode_at_drawn_size": scenario_decode_at_drawn_size,
     "effect_warmup": scenario_effect_warmup,
     "layer_warp": scenario_layer_warp,

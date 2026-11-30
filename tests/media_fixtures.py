@@ -121,6 +121,31 @@ def alpha_clip(path, width=320, height=180, n_frames=10, fps=30):
     return path
 
 
+def hap_clip(path, hap_format="hap", extra=(), width=320, height=180, n_frames=6, fps=30):
+    """A HAP clip of four colored quarters (red, green / blue, white at half alpha),
+    made with an ffmpeg program that has the hap encoder (PyAV's FFmpeg has only the
+    decoder). None if there is no such program."""
+    import shutil
+    import subprocess
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return None
+    qw, qh = width // 2, height // 2
+    d = n_frames / fps
+    graph = (f"color=red:s={qw}x{qh}:d={d}:r={fps},format=rgba[a];"
+             f"color=0x00FF00:s={qw}x{qh}:d={d}:r={fps},format=rgba[b];"
+             f"color=blue:s={qw}x{qh}:d={d}:r={fps},format=rgba[c];"
+             f"color=white@0.5:s={qw}x{qh}:d={d}:r={fps},format=rgba[e];"
+             f"[a][b]hstack[t];[c][e]hstack[u];[t][u]vstack")
+    try:
+        subprocess.run([exe, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", graph,
+                        "-c:v", "hap", "-format", hap_format, *extra, path],
+                       check=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return path if os.path.exists(path) else None
+
+
 def solid_png(path, size, rgba):
     Image.new("RGBA", size, rgba).save(path)
     return path
@@ -148,4 +173,9 @@ def build_fixture_set(directory):
         "red_png": solid_png(p("red.png"), (400, 300), (255, 0, 0, 255)),
         "green_png": solid_png(p("green.png"), (200, 150), (0, 255, 0, 255)),
     }
+    for key, fmt, extra in (("hap_dxt1", "hap", ("-chunks", "2")), ("hap_alpha", "hap_alpha", ()),
+                            ("hap_q", "hap_q", ())):
+        made = hap_clip(p(key + ".mov"), fmt, extra)
+        if made:
+            out[key] = made
     return out

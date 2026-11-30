@@ -35,6 +35,23 @@ MAX_LEN = 500
 
 _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 
+# Schemes added by plugins (plugins.py: PluginAPI.add_source): {scheme: label}.
+# Their sources are opened by the plugin, not by FFmpeg (render_engine.PluginSourcePlayer).
+PLUGIN_SCHEMES = {}
+# VisualDeck's own generators (generators.py), played by the Generators plugin: always a
+# plugin source, also while that plugin is off (then nothing is drawn, nothing is "missing").
+OWN_PLUGIN_SCHEMES = ("gen",)
+
+
+def register_scheme(scheme, label):
+    PLUGIN_SCHEMES[str(scheme).lower()] = str(label)
+
+
+def is_plugin(path):
+    """True for a live source that a plugin provides (e.g. ndi://, gen://)."""
+    sch = scheme(path)
+    return sch in PLUGIN_SCHEMES or sch in OWN_PLUGIN_SCHEMES
+
 # Low latency: start decoding from little data and never queue frames.
 _LOW_LATENCY = {"fflags": "nobuffer", "flags": "low_delay", "probesize": "500000", "analyzeduration": "1000000"}
 
@@ -46,7 +63,8 @@ def scheme(path):
 
 def is_live(path):
     """True if `path` is a live source URL rather than a file."""
-    return scheme(path) in SCHEMES
+    sch = scheme(path)
+    return sch in SCHEMES or sch in PLUGIN_SCHEMES or sch in OWN_PLUGIN_SCHEMES
 
 
 def is_device(path):
@@ -81,8 +99,16 @@ def label(path):
     """Short name for lists and headers, e.g. "UDP 0.0.0.0:5000", "Camera video=BRIO"."""
     sch = scheme(path)
     rest = str(path).split("://", 1)[1] if sch else str(path)
+    if sch == "gen":                            # VisualDeck's own generators (generators.py)
+        import generators
+        d = generators.describe(path)
+        if d:
+            return d
     if sch in DEVICE_FORMATS:
         return f"Camera {rest.lstrip('/')}"
+    if sch in PLUGIN_SCHEMES:
+        from urllib.parse import unquote
+        return f"{PLUGIN_SCHEMES[sch]} {unquote(rest.split('?', 1)[0].strip('/'))}".strip()
     rest = rest.split("?", 1)[0]
     if "@" in rest.split("/", 1)[0]:            # never show a password from user:pass@host
         rest = rest.split("@", 1)[1]
@@ -198,6 +224,8 @@ def probe(path, timeout=OPEN_TIMEOUT):
     "preview" (a PIL image at most PREVIEW_SIZE, from the frame PREVIEW_SETTLE_S
     after the first, or None)} or {"ok": False, "error"}. Blocks up to about
     2 x timeout: call it off the UI thread."""
+    if is_plugin(path):
+        return _probe_plugin(path, timeout)
     import av
     t0 = time.monotonic()
     url, fmt, opts = parse(path)
@@ -238,3 +266,52 @@ def probe(path, timeout=OPEN_TIMEOUT):
             container.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _probe_plugin(path, timeout):
+    """probe() for a plugin's source: open it through the plugin and read frames."""
+    import plugins
+    mgr = plugins.ACTIVE
+    entry = mgr.source_for(path) if mgr is not None else None
+    if entry is None:
+        return {"ok": False, "error": "the plugin for this source is not running"}
+    t0 = time.monotonic()
+    src = None
+    try:
+        src = entry["factory"](path)
+        if hasattr(src, "open"):
+            src.open()
+        first = last = t_first = None
+        while time.monotonic() - t0 < 2 * timeout:
+            arr = src.read()
+            if arr is None:
+                time.sleep(0.005)
+                continue
+            if first is None:
+                first, t_first = arr, time.monotonic()
+            last = arr
+            if time.monotonic() - t_first >= PREVIEW_SETTLE_S:
+                break
+        if first is None:
+            return {"ok": False, "error": f"no picture in {2 * timeout:g} s"}
+        preview = None
+        try:
+            from PIL import Image
+            from render_engine import plugin_frame_item
+            preview = Image.fromarray(plugin_frame_item(last, getattr(src, "pixel_format", "rgba"), "rgb"))
+            preview.thumbnail(PREVIEW_SIZE)
+        except Exception:  # noqa: BLE001
+            preview = None
+        fps = getattr(src, "fps", None)
+        return {"ok": True, "width": int(first.shape[1]), "height": int(first.shape[0]),
+                "fps": round(float(fps), 2) if fps else None, "codec": entry["label"],
+                "seconds": round(t_first - t0, 2), "audio": None, "preview": preview}
+    except Exception as e:  # noqa: BLE001
+        entry["plugin"].record_error("test", e)
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
+    finally:
+        if src is not None and hasattr(src, "close"):
+            try:
+                src.close()
+            except Exception:  # noqa: BLE001
+                pass

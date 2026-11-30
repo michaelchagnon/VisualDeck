@@ -1,0 +1,10 @@
+{
+  "id": "org.visualdeck.ndi",
+  "name": "NDI",
+  "version": "1.0.0",
+  "api": "1.0",
+  "entry": "ndi",
+  "description": "NDI® sources as live layers (ndi://), and a display's picture sent as an NDI source (Window › Video Outputs). Uses the NDI Runtime installed with NDI Tools or the NDI Runtime installer from ndi.video. NDI® is a registered trademark of Vizrt NDI AB.",
+  "author": "The VisualDeck Project",
+  "license": "MPL-2.0"
+}

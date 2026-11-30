@@ -10,6 +10,14 @@ points the picture follows a smooth surface through every point
 column), so a regular grid reproduces the picture exactly and moving one point
 bends the picture around it without kinks.
 
+Bézier handles: a point may have its own tangents ("handles": {"<index>":
+[ux, uy, vx, vy]}, per grid step, in output coordinates) instead of the
+smooth ones the spline gives it. The surface is then a Hermite (cubic Bézier)
+surface: along each row through the points with their u tangents, and down
+the columns with the v tangents carried across. With no handles it is the
+Catmull-Rom surface above, exactly. A mesh with handles is (cols, rows,
+points, handles), handles being ((index, (ux, uy, vx, vy)), ...).
+
 The mesh works inside the corner pin: the corner pin moves the whole mesh, the
 mesh shapes the picture within it (final position = pin(mesh(u, v))). Without
 a pin, the pin is the identity.
@@ -43,7 +51,9 @@ def identity(cols, rows):
     return [[i / (cols - 1), j / (rows - 1)] for j in range(rows) for i in range(cols)]
 
 
-def is_identity(cols, rows, points, tol=1e-6):
+def is_identity(cols, rows, points, handles=(), tol=1e-6):
+    if handles:
+        return False
     return all(abs(a - b) <= tol for p, q in zip(points, identity(cols, rows)) for a, b in zip(p, q))
 
 
@@ -72,7 +82,26 @@ def parse(raw):
         return None
     if any(len(p) != 2 for p in pts) or any(v != v or not (-LIMIT <= v <= 1 + LIMIT) for p in points for v in p):
         return None
-    return cols, rows, points
+    handles = _parse_handles(raw.get("handles"), cols * rows)
+    return (cols, rows, points, handles) if handles else (cols, rows, points)
+
+
+MAX_TANGENT = 4.0        # a handle's tangent, per grid step, at most this many output widths
+
+
+def _parse_handles(raw, n):
+    if not isinstance(raw, dict):
+        return ()
+    out = []
+    for k, v in raw.items():
+        try:
+            i = int(k)
+            t = tuple(float(x) for x in v)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i < n and len(t) == 4 and all(x == x and abs(x) <= MAX_TANGENT for x in t):
+            out.append((i, t))
+    return tuple(sorted(out))
 
 
 def clean(raw):
@@ -86,8 +115,11 @@ def clean(raw):
 
 
 def as_dict(mesh):
-    cols, rows, points = mesh
-    return {"cols": cols, "rows": rows, "points": [[round(x, 6), round(y, 6)] for x, y in points]}
+    cols, rows, points = mesh[:3]
+    out = {"cols": cols, "rows": rows, "points": [[round(x, 6), round(y, 6)] for x, y in points]}
+    if len(mesh) > 3 and mesh[3]:
+        out["handles"] = {str(i): [round(v, 6) for v in t] for i, t in mesh[3]}
+    return out
 
 
 # --- The surface ------------------------------------------------------------------
@@ -126,13 +158,72 @@ def _grid_params(cols, rows, segments=SEGMENTS):
     return axis(cols), axis(rows)
 
 
+@functools.lru_cache(maxsize=64)
+def _hermite(n, samples):
+    """(Wp, Wt): (len(samples), n) weights of the points and of their tangents along an
+    axis of n points (cubic Hermite per segment; tangents per grid step)."""
+    t = np.asarray(samples, dtype=np.float64) * (n - 1)
+    seg = np.clip(np.floor(t), 0, n - 2).astype(int)
+    f = t - seg
+    f2, f3 = f * f, f * f * f
+    rows = np.arange(len(t))
+    wp = np.zeros((len(t), n))
+    wt = np.zeros((len(t), n))
+    np.add.at(wp, (rows, seg), 2 * f3 - 3 * f2 + 1)
+    np.add.at(wp, (rows, seg + 1), -2 * f3 + 3 * f2)
+    np.add.at(wt, (rows, seg), f3 - 2 * f2 + f)
+    np.add.at(wt, (rows, seg + 1), f3 - f2)
+    wp.setflags(write=False)
+    wt.setflags(write=False)
+    return wp, wt
+
+
+@functools.lru_cache(maxsize=16)
+def _tangent_matrix(n):
+    """(n, n): the spline's own tangent at each point from the points (Catmull-Rom; the
+    ends from the linear extension: P1 - P0)."""
+    d = np.zeros((n, n))
+    for i in range(n):
+        if i == 0:
+            d[0, 0], d[0, 1] = -1.0, 1.0
+        elif i == n - 1:
+            d[i, i - 1], d[i, i] = -1.0, 1.0
+        else:
+            d[i, i - 1], d[i, i + 1] = -0.5, 0.5
+    d.setflags(write=False)
+    return d
+
+
+def tangents(mesh):
+    """(tu, tv): arrays (rows, cols, 2) of every point's tangent along u and v, its handle's
+    where it has one."""
+    cols, rows, points = mesh[:3]
+    p = np.asarray(points, dtype=np.float64).reshape(rows, cols, 2)
+    tu = np.einsum("ij,rjk->rik", _tangent_matrix(cols), p)
+    tv = np.einsum("ij,jck->ick", _tangent_matrix(rows), p)
+    for i, (ux, uy, vx, vy) in (mesh[3] if len(mesh) > 3 else ()):
+        tu[i // cols, i % cols] = (ux, uy)
+        tv[i // cols, i % cols] = (vx, vy)
+    return tu, tv
+
+
 def surface(mesh, us, vs):
     """Output positions of the picture points (us x vs): array (len(vs), len(us), 2)."""
-    cols, rows, points = mesh
+    cols, rows, points = mesh[:3]
     p = np.asarray(points, dtype=np.float64).reshape(rows, cols, 2)
-    wu = _weights(cols, tuple(float(u) for u in us))
-    wv = _weights(rows, tuple(float(v) for v in vs))
-    return np.einsum("aj,jik,bi->abk", wv, p, wu)
+    us_t = tuple(float(u) for u in us)
+    vs_t = tuple(float(v) for v in vs)
+    if len(mesh) <= 3 or not mesh[3]:
+        wu = _weights(cols, us_t)
+        wv = _weights(rows, vs_t)
+        return np.einsum("aj,jik,bi->abk", wv, p, wu)
+    tu, tv = tangents(mesh)
+    wpu, wtu = _hermite(cols, us_t)
+    wpv, wtv = _hermite(rows, vs_t)
+    # along each row with the u tangents; the v tangents carried across the row by the spline
+    c = np.einsum("ai,rik->rak", wpu, p) + np.einsum("ai,rik->rak", wtu, tu)
+    tvu = np.einsum("ai,rik->rak", _weights(cols, us_t), tv)
+    return np.einsum("br,rak->bak", wpv, c) + np.einsum("br,rak->bak", wtv, tvu)
 
 
 def evaluate(mesh, u, v):
@@ -172,6 +263,7 @@ def resize(mesh_or_none, cols, rows):
     grid), or the identity when there was no mesh."""
     if mesh_or_none is None:
         return identity(cols, rows)
+    # (handles belong to points of the old grid; the new points take the shape, smooth)
     us = [i / (cols - 1) for i in range(cols)]
     vs = [j / (rows - 1) for j in range(rows)]
     s = surface(mesh_or_none, us, vs)

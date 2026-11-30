@@ -1,0 +1,10 @@
+{
+  "id": "org.visualdeck.generators",
+  "name": "Generators",
+  "version": "1.0.0",
+  "api": "1.0",
+  "entry": "gen_source",
+  "description": "Pictures VisualDeck makes itself, with no media file: a color, a gradient, moving noise and live text (a clock, a ticker). Insert › Add Generator… makes one; they play as live sources (gen://) in every render mode.",
+  "author": "The VisualDeck Project",
+  "license": "MPL-2.0"
+}

@@ -42,7 +42,8 @@ def test_sections_open_close_and_summaries(root, tmp_path):
                                       "effects": [{"name": "Invert.fs", "inputs": {}}]})
     try:
         secs = ed.sections
-        assert list(secs) == ["position", "look", "color", "mask", "warp", "effects"]   # no Playback for an image
+        assert list(secs) == ["position", "look", "color", "mask", "warp", "effects",
+                              "animation"]                                    # no Playback for an image
         assert secs["position"].opened and not secs["look"].opened
         assert secs["look"].hint.cget("text") == "50 %, Add"
         assert secs["mask"].hint.cget("text") == "Ellipse" and secs["effects"].hint.cget("text") == "Invert"

@@ -16,6 +16,8 @@ What it understands:
   live cue, or a display): command "fader" with (fader index, value).
 - MIDI Show Control (MSC), if enabled: the System Exclusive show-control
   messages lighting and sound desks and QLab send (see parse_msc).
+- A pad controller's grid (midi_grid.py), if set: a Note On on a pad that is
+  not a learned trigger sends command "grid" with (layer row, cue column).
 
 A trigger is stored as [kind, channel, number] with kind "note" or "cc",
 channel 1-16 and number 0-127, in ~/.visualdeck/config.json.
@@ -241,13 +243,15 @@ def find_port(ports, wanted):
 
 class MidiRemote:
     def __init__(self, on_command, port_name="", mapping=None, program_change=True, backend=None,
-                 timecode=False, faders=None, msc=False, msc_device=0):
+                 timecode=False, faders=None, msc=False, msc_device=0, tempo=None, grid=None):
         """on_command(command, argument) is called on the MIDI thread; it must only enqueue.
         timecode=True also reads MIDI timecode: the newest time is in
         self.timecode as (h, m, s, f, rate_code, monotonic seconds) for the UI to poll."""
         import timecode as _tc
         self.on_command = on_command
         self.read_timecode = bool(timecode)
+        self.tempo = tempo                          # tempo.Tempo fed with MIDI clock, or None
+        self.grid = grid                            # midi_grid settings (cleaned) for pads, or None
         self.msc = bool(msc)                        # MIDI Show Control (parse_msc)
         self.msc_device = msc_device if isinstance(msc_device, int) and 0 <= msc_device <= 0x6F else 0
         self.msc_last = None                        # the last MSC message received (for the setup window)
@@ -287,9 +291,10 @@ class MidiRemote:
                 _close(m)
                 return False
             m.open_port(idx)
-            if (self.read_timecode or self.msc) and hasattr(m, 'ignore_types'):
-                # MTC is "timing" + SysEx; MSC is SysEx
-                m.ignore_types(sysex=False, timing=not self.read_timecode, active_sense=True)
+            if (self.read_timecode or self.msc or self.tempo is not None) and hasattr(m, 'ignore_types'):
+                # MTC and MIDI clock are "timing" (MTC also SysEx); MSC is SysEx
+                m.ignore_types(sysex=False, timing=not (self.read_timecode or self.tempo is not None),
+                               active_sense=True)
             m.set_callback(self._on_message)
         except Exception as e:  # noqa: BLE001 - e.g. the port is in use by another program (Windows)
             self.error = f"cannot open MIDI input: {e}"
@@ -331,6 +336,10 @@ class MidiRemote:
                         self.received += 1
                         self.on_command(cmd[0], cmd[1])
                 return
+            if msg and msg[0] in (0xF8, 0xFA, 0xFB, 0xFC):   # MIDI clock and transport (tempo.py)
+                if self.tempo is not None:
+                    self.tempo.midi(msg[0])
+                return
             if msg and msg[0] >= 0xF0:                       # system messages: MTC (and MSC above)
                 if self.read_timecode:
                     tc = self._mtc.feed(list(msg))
@@ -355,6 +364,10 @@ class MidiRemote:
                 learn([trig[0], trig[1], trig[2]])
                 return
             cmd = self.decoder.command(trig)
+            if cmd is None and trig[0] == "note" and self.grid is not None:
+                import midi_grid
+                cell = midi_grid.cell_for(self.grid, trig[1], trig[2])
+                cmd = ("grid", cell) if cell is not None else None
             if cmd is None:
                 return
             self.received += 1

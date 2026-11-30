@@ -10,9 +10,9 @@
   <img src="docs/images/main-window.png" alt="VisualDeck's main window: the media list, a grid of video cues across four layers, and the preview of the live cue above the GO button">
 </p>
 
-**VisualDeck** is free, open-source software for playing video, images, cameras and live streams on projectors and screens, cue by cue. Build your show as a grid of cues and layers, then press **GO**. It's made for theater, live events, installations and VJ sets. Projection mapping, multi-screen output and remote control by OSC, MIDI, timecode and DMX are all built in.
+**VisualDeck** is free, open-source software for playing video, images, cameras and live streams on projectors and screens, cue by cue. Build your show as a grid of cues and layers, then press **GO**. It's made for theater, live events, installations and VJ sets. Projection mapping, multi-screen output, NDI and Spout, and remote control by OSC, MIDI, timecode and DMX are all built in.
 
-### [⬇ Download VisualDeck 1.0 for Windows](https://github.com/michaelchagnon/VisualDeck/releases/latest)
+### [⬇ Download VisualDeck 1.1 for Windows](https://github.com/michaelchagnon/VisualDeck/releases/latest)
 
 One installer with everything included: no Python, codecs or FFmpeg to install separately.
 
@@ -28,13 +28,14 @@ One installer with everything included: no Python, codecs or FFmpeg to install s
 ### Cue-based show control
 - A **cue grid**: each column is a cue and each row is a layer. Drag media into it.
 - **GO, BACK and Blackout.** Click any cue to cut straight to it. Cues can have numbers, names and notes.
-- **Transitions** per cue: cut, fade, smooth fade or dip to black.
+- **Transitions** per cue: cut, fade, smooth fade, dip to black, wipe, push, iris and image wipe.
 - **Follows:** continue automatically after a set time or when a cue's videos end.
 - **Presentation Mode** for slideshows and loops, plus a **schedule** for cues at set times of day.
 - **Seamless cuts:** the next cue is preloaded, and **Keep Ready** holds any cue ready to play at once.
 - **Blind editing:** change the live cue without the audience seeing it, preview the change, then **Update Output**.
 - **Rehearsal tools:** start a cue from any point, and undo or redo any change.
 - **Lock Editing** for the show, and a **Preshow Check** that lists problems before the doors open.
+- **Text and surtitles:** titles and credits made in the app, and a pasted script turned into one cue per surtitle.
 
 ### Video, images and sound
 - Plays **H.264, H.265 (HEVC), ProRes (including 4444 with transparency), HAP, HAP Alpha and DXV** in MP4, MOV, AVI and MKV files.
@@ -48,16 +49,21 @@ One installer with everything included: no Python, codecs or FFmpeg to install s
 - Set each layer's **position, size and rotation**, with **opacity**, **blend modes**, **color correction** and **masks** (rectangle or ellipse, soft edges).
 - **Real-time shader effects:** up to four on each layer and on each display. The nine built-in effects are Blur, Invert, Kaleidoscope, Mirror, Pixelate, RGB Split, Tint, Trails and Wave. You can add your own **ISF** effects.
 - **Warp points** bend a single picture to fit a piece of scenery.
+- **Layer animation:** entrances and exits (fade, fly in, slide, zoom, spin, wipe, iris) and keyframes for position, size, rotation and opacity.
+- **Generators:** color, gradient, moving noise and live text (the time, the date or a scrolling ticker) with no media file.
 
 ### Projection mapping and multiple screens
 - Use **any number of displays**, and send each layer to the display you choose.
 - **Corner pin** and **mesh warp** for each display, with 1-pixel nudges from the arrow keys.
 - **Edge blending** and **Span Displays** join projectors into one wide picture, side by side or in grids. **Slices** let you place each display's part of the picture by hand.
+- **Mask pictures** keep light off the set or the audience, and **surfaces** send parts of one projector's picture to several set pieces. Mesh points have **Bézier handles**.
+- **One layer on several displays**, each with its own corner pin, mesh and blend.
 - **Test patterns** (grid, color bars, white) and **output presets** for each venue.
 
 ### Live cameras and streams
 - **USB cameras and capture cards** as live layers, with a test view before you use them.
 - **Network streams** that FFmpeg can receive (such as UDP or RTSP), with sound, and automatic reconnection.
+- **NDI** and **Spout** in and out, and **video outputs** that send a display's picture to other programs and devices, including **Blackmagic DeckLink** cards.
 
 ### Show control and remote control
 - **OSC** commands, so any OSC sender (QLab, Bitfocus Companion, TouchOSC and others) can trigger cues.
@@ -65,11 +71,16 @@ One installer with everything included: no Python, codecs or FFmpeg to install s
 - **MIDI**: notes, Program Change, faders and MIDI learn. Also **MIDI Show Control (MSC)** and **MIDI timecode (MTC)**.
 - **SMPTE LTC** timecode from an audio input.
 - **DMX** over Art-Net or sACN, in from a lighting console and out to it.
+- **Projector control** over PJLink from cues: power, shutter and input.
+- **Tempo** by tap, MIDI clock or Ableton Link; effects that follow the beat or the sound; **clip launch mode** and **MIDI pad controllers** with lights for live visuals.
 
 ### Built for reliable shows
 - **Output Health** shows frame rate, late frames, decoders and sound, with plain-language warnings, and watches for frozen video.
 - **Autosave and crash recovery**, **missing-media relinking**, and **Collect Show** to package a show with its media.
-- A built-in **Soak Test**. A VisualDeck 1.0 release candidate ran a **72-hour unattended test** with no render errors.
+- **Starts with the computer** and resumes Presentation Mode after a power cut, for installations.
+- A **backup machine** follows the main one cue for cue and takes over at a keypress.
+- A built-in **Soak Test**. A VisualDeck 1.0 release candidate ran a **72-hour unattended test** with no render errors, and 1.1 an 8-hour one.
+- **Plugins** add live sources, cue actions and tools ([docs/PLUGINS.md](docs/PLUGINS.md)).
 
 ## Screenshots
 
@@ -82,7 +93,7 @@ One installer with everything included: no Python, codecs or FFmpeg to install s
 
 ## Install
 
-1. Download **`VisualDeck-1.0.0-setup.exe`** from the [latest release](https://github.com/michaelchagnon/VisualDeck/releases/latest).
+1. Download **`VisualDeck-1.1.0-setup.exe`** from the [latest release](https://github.com/michaelchagnon/VisualDeck/releases/latest).
 2. Run it. It installs for your Windows user only, with **no administrator rights needed**, and adds a Start menu entry, a desktop shortcut and an uninstaller.
 3. If Windows SmartScreen warns about a new app, choose **More info › Run anyway**.
 
@@ -108,11 +119,11 @@ Press **F1** in the app for the full help, which is also in the [user guide](doc
 
 **Do I need to install anything else?** No. The installer includes Python, FFmpeg (an LGPL build) and every library VisualDeck uses.
 
-**Does it do projection mapping?** Yes: corner pin, mesh warp, warp points, masks, edge blending and multi-projector spans. It doesn't do 3D projection mapping.
+**Does it do projection mapping?** Yes: corner pin, mesh warp with Bézier handles, warp points, masks and mask pictures, surfaces, edge blending and multi-projector spans. It doesn't do 3D projection mapping.
 
-**Can it run unattended?** Yes. Presentation Mode with Loop, or the schedule, runs a show by itself, and the PC is kept awake while VisualDeck is open.
+**Can it run unattended?** Yes. Presentation Mode with Loop, or the schedule, runs a show by itself, and the PC is kept awake while VisualDeck is open. VisualDeck can start when you sign in to Windows and pick up Presentation Mode where the show left off.
 
-**Mac or Linux?** The release is for Windows. VisualDeck also runs from source on Linux, which is used for its automated tests. macOS is untested.
+**Mac or Linux?** The release is for Windows. VisualDeck also runs from source on Linux, which is used for its automated tests, and a Linux build can be made from the source. macOS doesn't run yet.
 
 ## Documentation
 

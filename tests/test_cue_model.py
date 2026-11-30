@@ -27,7 +27,7 @@ def test_newer_show_files_are_flagged_and_their_unknown_keys_kept():
 
 def test_malformed_cue_settings_are_dropped_not_fatal():
     raw = {"0": {"transition": "Fade", "duration": 2, "notes": " hi ", "follow": {"mode": "after", "seconds": 3}},
-           "1": {"transition": "Wipe", "duration": -1, "follow": {"mode": "after", "seconds": "x"}},
+           "1": {"transition": "Star Wipe", "duration": -1, "follow": {"mode": "after", "seconds": "x"}},
            "x": {"notes": "bad key"}, "2": "not a dict", "3": {"duration": True, "follow": {"mode": "end"}}}
     assert ps.clean_cue_settings(raw) == {
         "0": {"transition": "Fade", "duration": 2.0, "notes": " hi ", "follow": {"mode": "after", "seconds": 3.0}},

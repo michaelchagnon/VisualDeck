@@ -35,14 +35,18 @@ import version  # noqa: E402
 SITE = "https://visualdeck.org"
 GITHUB = "https://github.com/michaelchagnon/VisualDeck"
 BITCOIN = "bc1qv6aw43faucxyvne7z4hr7yystxu8vu5sf5fc3m"
+# Google Analytics 4 measurement ID, the same property as the 1.0b site (None turns the tag off)
+GA_ID = "G-J37R7T8MVN"
+PRIVACY_DATE = "2026-11-28"   # change it with website/templates/privacy.html
+# The published download (deploy the site only once this installer is on the GitHub release)
 RELEASE = {
-    "label": version.LABEL,
-    "version": version.VERSION,
-    "date": "2026-11-21",
-    "date_text": "November 21, 2026",
-    "filename": f"VisualDeck-{version.VERSION}-setup.exe",
-    "size_bytes": 93278786,
-    "sha256": "f255aae7802d048a2139c6556e8eb9e41fd08a35ab5e88f15a9db37fcdaba9e5",
+    "label": "1.1",
+    "version": "1.1.0",
+    "date": "2026-11-30",
+    "date_text": "November 30, 2026",
+    "filename": "VisualDeck-1.1.0-setup.exe",
+    "size_bytes": 95279129,
+    "sha256": "32f0b37fb7e9f98ef92292aca5bc6ee6d54ee7a5d66cadfa15a4b38431f219e0",
 }
 RELEASE["download_url"] = f"{GITHUB}/releases/download/v{RELEASE['version']}/{RELEASE['filename']}"
 RELEASE["size_text"] = f"{RELEASE['size_bytes'] / 1048576:.0f} MB"
@@ -55,10 +59,14 @@ DOWNLOAD_ICON = ('<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
 
 GROUPS = [
     ("Start here", ["Quick start: running a show", "Getting started", "Shows and files"]),
-    ("Building a show", ["Cues and layers", "Position editor", "Shader effects", "Sound", "Live sources"]),
-    ("Running a show", ["Running the show", "Cue settings and follow", "Blind editing", "Presentation Mode"]),
-    ("Outputs", ["Outputs and test patterns", "Output Health", "Missing media and Collect Show"]),
+    ("Building a show", ["Cues and layers", "Position editor", "Animation", "Shader effects", "Text and surtitles",
+                         "Sound", "Live sources", "Live visuals"]),
+    ("Running a show", ["Running the show", "Cue settings and follow", "Blind editing", "Presentation Mode",
+                        "Starting with the computer"]),
+    ("Outputs", ["Outputs and test patterns", "Video outputs", "Backup machine", "Output Health",
+                 "Missing media and Collect Show"]),
     ("Remote control", ["Remote control", "OSC commands", "Browser remote and HTTP API", "@remote-control-reference"]),
+    ("Extending VisualDeck", ["Plugins"]),
     ("Reference", ["Preferences", "Keyboard shortcuts", "Troubleshooting", "Help menu", "About VisualDeck",
                    "@known-issues", "@changelog"]),
 ]
@@ -80,9 +88,18 @@ TOPIC_META = {
     "Position editor": ("position-editor", None,
         "Position, size, rotation, opacity, blend mode, color, speed, sound volume, masks, warp points and effects "
         "for one cell of the cue grid."),
+    "Animation": ("animation", None,
+        "Layer entrances and exits (fade, fly, slide, push, zoom, spin, wipe, iris) with easing, keyframes, "
+        "presets, and triggers by cue or remote control."),
+    "Live visuals": ("live-visuals", None,
+        "Tempo from taps, MIDI clock or Ableton Link, clips launched on the beat, generators, effects that "
+        "follow the music, effect presets and controller LEDs."),
     "Shader effects": ("shader-effects", None,
         "VisualDeck's nine built-in real-time ISF shader effects and their settings, up to four on each layer and "
         "display, and how to add your own."),
+    "Text and surtitles": ("text-and-surtitles", None,
+        "Titles, announcements and surtitles as cues: text with font, size, color, outline, box and position, "
+        "and one cue per title from a pasted script."),
     "Sound": ("sound", None,
         "Play the sound of videos: choose the output device, test it, set each video's volume, and delay the sound "
         "to match the projector."),
@@ -101,9 +118,18 @@ TOPIC_META = {
     "Presentation Mode": ("presentation-mode", None,
         "Let the cue list run by itself every few seconds, like a slideshow, for foyer loops, exhibitions and "
         "rehearsal run-throughs, with Loop."),
+    "Starting with the computer": ("starting-with-the-computer", "Starting with the computer",
+        "Start VisualDeck when Windows signs in and resume Presentation Mode after a restart or power cut, with "
+        "nothing to answer, for unattended installations."),
     "Outputs and test patterns": ("outputs-and-test-patterns", None,
         "Choose displays, corner pin, mesh warp, edge blending, Span Displays, slices, test patterns and output "
         "presets for projectors and screens."),
+    "Video outputs": ("video-outputs", None,
+        "Send a display's picture over NDI, Spout and other plugin outputs: size, frame rate, settings, "
+        "status and what it costs."),
+    "Backup machine": ("backup-machine", None,
+        "Run a second computer that follows the main one cue for cue, and take over with one key if the main "
+        "computer fails."),
     "Output Health": ("output-health", None,
         "Output Health shows the frame rate, late frames, render cost, errors, missing media, every video's "
         "decoder and which GPU draws the output."),
@@ -119,9 +145,12 @@ TOPIC_META = {
     "Browser remote and HTTP API": ("browser-remote-and-http-api", None,
         "Run VisualDeck from a phone or tablet browser, and from scripts over HTTP: the remote page, its safety "
         "rules and every API endpoint."),
+    "Plugins": ("plugins", None,
+        "Add live sources, video outputs, cue actions and controls with plugins: install, turn on and off, "
+        "settings, errors, and the Professional license."),
     "Preferences": ("preferences", None,
         "VisualDeck's Preferences: editing the live cue, remote control, audio, the three render modes with their "
-        "advanced options, and video decoding."),
+        "advanced options, video decoding and starting with Windows."),
     "Keyboard shortcuts": ("keyboard-shortcuts", None,
         "Every VisualDeck keyboard shortcut: GO (Space), BACK (Shift+Space), Blackout (Ctrl+B), Update Output, "
         "cues 1 to 9, files and windows."),
@@ -145,6 +174,7 @@ SEO_TITLES = {
     "Outputs and test patterns": "Corner pin, mesh warp and edge blending",
     "Output Health": "Output Health: frame rate and decoders",
     "Help menu": "Help menu and logs",
+    "Starting with the computer": "Start with Windows, resume after a restart",
     "About VisualDeck": "About VisualDeck and its license",
     "Position editor": "Position editor: layers, blend and masks",
 }
@@ -162,7 +192,7 @@ MD_PAGES = {
                        "render modes, sound, cues, outputs and security."},
     "@changelog": {
         "slug": "changelog", "title": "Changelog", "file": "public/CHANGELOG.md", "h1": "VisualDeck changelog",
-        "description": "What changed in each VisualDeck release, from the 1.0 stable release back to the original "
+        "description": "What changed in each VisualDeck release, from 1.1 back to the original "
                        "1.0b beta."},
 }
 
@@ -228,8 +258,9 @@ FAQ = [
      "before the show."),
     ("Can it run an installation unattended?",
      "Yes. Presentation Mode loops cues on a timer, the schedule runs cues at set times of day, and Windows "
-     "doesn't go to sleep while VisualDeck is open. A 1.0 release candidate ran for 72 hours unattended in the "
-     "built-in Soak Test with no render errors. The schedule works while VisualDeck is open; it doesn't wake a "
+     "doesn't go to sleep while VisualDeck is open, and VisualDeck can start when you sign in and resume "
+     "Presentation Mode. A 1.0 release candidate ran for 72 hours unattended in the built-in Soak Test with no "
+     "render errors. The schedule works while VisualDeck is open; it doesn't wake a "
      "sleeping computer or start VisualDeck."),
     ("What computer do I need?",
      "Windows 10 or 11, 64-bit, with 8 GB of memory recommended. Performance Mode, which effects and blend modes "
@@ -444,7 +475,7 @@ def build(out):
     env = jinja2.Environment(loader=jinja2.FileSystemLoader(HERE / "templates"), autoescape=True,
                              trim_blocks=True, lstrip_blocks=True)
     common = {"site": SITE, "github": GITHUB, "release": RELEASE, "css_version": css_version,
-              "download_icon": DOWNLOAD_ICON, "bitcoin": BITCOIN, "img": images.img, "figure": images.figure}
+              "download_icon": DOWNLOAD_ICON, "bitcoin": BITCOIN, "ga_id": GA_ID, "img": images.img, "figure": images.figure}
     pages = []   # (path, lastmod)
 
     def write(path, template, **ctx):
@@ -542,6 +573,17 @@ def build(out):
             breadcrumb([("Home", "/"), ("Documentation", "/docs/"), (page["short"], url)])]})
         write(url, "doc.html", title=head_title, description=page["description"], jsonld=[doc_ld], nav=nav,
               page=page, section="docs", og_type="article")
+
+    # Privacy (the site uses Google Analytics: GA_ID)
+    priv_ld = ld({"@context": "https://schema.org", "@graph": [
+        {"@type": "WebPage", "@id": f"{SITE}/privacy/", "url": f"{SITE}/privacy/", "name": "Privacy",
+         "isPartOf": {"@id": f"{SITE}/#website"}, "dateModified": PRIVACY_DATE},
+        breadcrumb([("Home", "/"), ("Privacy", "/privacy/")])]})
+    write("/privacy/", "privacy.html", title="Privacy | VisualDeck",
+          description="The VisualDeck app collects nothing about you or your shows. visualdeck.org counts visits "
+                      "with Google Analytics; what it records and how to opt out.",
+          jsonld=[priv_ld], section="privacy",
+          privacy_date=datetime.date.fromisoformat(PRIVACY_DATE).strftime("%B %-d, %Y"))
 
     # 404
     write("/404.html", "404.html", title="Page not found | VisualDeck",

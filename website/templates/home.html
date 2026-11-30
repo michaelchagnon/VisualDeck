@@ -45,7 +45,8 @@
           <p>Each column is a cue and each row is a layer. Drag clips and stills from the media list into the cells, and give each cue the number the stage manager calls (5.5 is fine) and a name you'll recognize at a glance.</p>
           <p>Lower rows draw over higher ones, so a title, a rain overlay or a logo is just another layer. Notes in Cue Settings appear above the preview while the cue is live.</p>
           <ul>
-            <li>Transitions for each cue: cut, fade, smooth fade or dip to black.</li>
+            <li>Transitions for each cue: cut, fade, smooth fade, dip to black, wipe, push, iris and image wipe.</li>
+            <li>Titles and surtitles made in the app: paste a script and get one cue per surtitle.</li>
             <li>Follows: carry on after a set time, or when the cue's videos end.</li>
             <li>Undo and redo for every change to the show.</li>
           </ul>
@@ -149,12 +150,12 @@
         <tbody>
           <tr><th scope="row">Video</th><td>H.264, H.265 (HEVC), ProRes including 4444 with transparency, HAP, HAP Alpha and DXV, in MP4, MOV, AVI and MKV files</td></tr>
           <tr><th scope="row">Images</th><td>JPG, PNG with transparency, BMP and GIF</td></tr>
-          <tr><th scope="row">Live sources</th><td>USB cameras and capture cards; network streams such as UDP and RTSP, with sound and automatic reconnection</td></tr>
+          <tr><th scope="row">Live sources</th><td>USB cameras and capture cards; network streams such as UDP and RTSP, with sound and automatic reconnection; NDI and Spout; generators (color, gradient, noise, live text)</td></tr>
           <tr><th scope="row">Sound</th><td>From video files, to the output device you choose, with a volume for each video and a delay to line sound up with the projector</td></tr>
           <tr><th scope="row">Playback</th><td>Speed, reverse, ping-pong, in and out points; Make Playback Copy for hard-to-play files</td></tr>
-          <tr><th scope="row">Outputs</th><td>Any number of displays, with each layer sent to the display you choose; corner pin, mesh warp, edge blending, spans, slices, test patterns and output presets</td></tr>
-          <tr><th scope="row">Effects</th><td>Nine built-in ISF shader effects plus your own; up to four on each layer and on each display</td></tr>
-          <tr><th scope="row">Show control</th><td>OSC, browser remote and HTTP API, MIDI, MIDI Show Control, MIDI timecode, SMPTE LTC, Art-Net and sACN in and out</td></tr>
+          <tr><th scope="row">Outputs</th><td>Any number of displays, with each layer sent to one or several of them; corner pin, mesh warp with Bézier handles, mask pictures, surfaces, edge blending, spans, slices, test patterns and output presets; video outputs to NDI, Spout and Blackmagic DeckLink</td></tr>
+          <tr><th scope="row">Effects</th><td>Nine built-in ISF shader effects plus your own; up to four on each layer and on each display; settings that follow the beat or the sound; presets</td></tr>
+          <tr><th scope="row">Show control</th><td>OSC, browser remote and HTTP API, MIDI, MIDI Show Control, MIDI timecode, SMPTE LTC, Art-Net and sACN in and out; PJLink projector control; tempo by tap, MIDI clock or Ableton Link</td></tr>
           <tr><th scope="row">Render modes</th><td>Performance (GPU, OpenGL 3.3), Balanced and Compatibility (CPU)</td></tr>
           <tr><th scope="row">System</th><td>Windows 10 or 11, 64-bit. Performance Mode needs a graphics card or integrated GPU with OpenGL 3.3. 8 GB of memory recommended.</td></tr>
           <tr><th scope="row">License</th><td>Mozilla Public License 2.0. The installer includes Python, FFmpeg (an LGPL build) and every library VisualDeck uses.</td></tr>
@@ -182,7 +183,7 @@
           <h3>What it doesn't do (yet)</h3>
           <ul>
             <li>Audio-only or lighting cues. VisualDeck plays picture, and the sound that comes with it.</li>
-            <li>NDI, Spout or Syphon, 3D projection mapping, or a timeline.</li>
+            <li>Syphon, 3D projection mapping, or a timeline.</li>
             <li>macOS. The release is for Windows; the source also runs on Linux.</li>
           </ul>
           <p class="small"><a href="/docs/known-issues/">Known issues and limitations</a></p>

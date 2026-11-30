@@ -26,7 +26,8 @@ there); isf_FragNormCoord is as ISF says (0, 0 at the bottom left).
 Effects are looked up in the effects folder that comes with VisualDeck
 (src/effects), in ~/.visualdeck/effects and in the open show's "effects"
 folder (Collect Show copies the show's own effects there). Saved with the layer as
-"effect": {"name": file name, "inputs": {NAME: value}}.
+"effect": {"name": file name, "inputs": {NAME: value}, "follow": inputs that
+follow the sound or the beat (modulation.py)}.
 
 Only Performance Mode (OpenGL) draws effects. No GL here (render_engine.py
 compiles and runs them).
@@ -338,6 +339,7 @@ _LOCATED = re.compile(r"^(?:ERROR:\s*)?(\d+\s*[:(]\s*\d+.*)$", re.I)
 
 
 SHOW_DIR = None        # the open show's "effects" folder (Collect Show copies effects there)
+PLUGIN_DIRS = []       # effect folders added by plugins (plugins.py), after the built-in ones
 
 
 def set_show_folder(folder):
@@ -350,9 +352,9 @@ def set_show_folder(folder):
 
 
 def search_dirs():
-    """Later folders win: built-in, then the user's, then the show's own (a
-    collected show plays with the effects it was made with)."""
-    return [BUILTIN_DIR, USER_DIR] + ([SHOW_DIR] if SHOW_DIR else [])
+    """Later folders win: built-in, plugins' folders, then the user's, then the
+    show's own (a collected show plays with the effects it was made with)."""
+    return [BUILTIN_DIR] + list(PLUGIN_DIRS) + [USER_DIR] + ([SHOW_DIR] if SHOW_DIR else [])
 
 
 def custom_files(names):
@@ -552,11 +554,18 @@ def pick(effects, selector):
 
 
 def clean(raw):
-    """The saved layer value: {'name': str, 'inputs': {NAME: value}} or None."""
+    """The saved layer value: {'name': str, 'inputs': {NAME: value}, 'follow'?: {NAME:
+    {'source', 'depth'}}} (modulation.py; only when an input follows a signal) or None."""
     if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not raw["name"].strip():
         return None
     inputs = raw.get("inputs") if isinstance(raw.get("inputs"), dict) else {}
-    return {"name": raw["name"].strip(), "inputs": {str(k): v for k, v in inputs.items()}}
+    out = {"name": raw["name"].strip(), "inputs": {str(k): v for k, v in inputs.items()}}
+    if raw.get("follow"):
+        from modulation import clean_follow       # modulation imports this module
+        follow = clean_follow(raw["follow"])
+        if follow:
+            out["follow"] = follow
+    return out
 
 
 def title(effect_or_name):

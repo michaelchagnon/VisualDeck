@@ -51,6 +51,9 @@ SHORTCUTS = (
     Shortcut("add_cue", _ctrl_shift("c"), "Ctrl+Shift+C", "Add a cue (column)", "Insert"),
     Shortcut("add_layer", _ctrl_shift("l"), "Ctrl+Shift+L", "Add a layer (row)", "Insert"),
     Shortcut("lock", _ctrl("l"), "Ctrl+L", "Lock or unlock editing (GO, BACK and Blackout still work)", "Show"),
+    Shortcut("take_over", _ctrl_shift("t"), "Ctrl+Shift+T", "Backup machine: take over from the main computer",
+             "Show"),
+    Shortcut("tap", _ctrl_shift("m"), "Ctrl+Shift+M", "Tap Tempo: each press is a beat (M for metronome)", "Show"),
     Shortcut("help", ("<F1>",), "F1", "Help", "Help", in_text_fields=True),
 )
 

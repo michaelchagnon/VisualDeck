@@ -104,6 +104,15 @@ def rewrite(data, mapping, show_path):
     for cell in data.get("media_cells", {}).values():
         if isinstance(cell, dict) and cell.get("path"):
             cell["path"] = m(cell["path"])
+    # Image Wipe pictures (transitions.py): the show default's and the cues' own
+    if isinstance(data.get("transitions"), dict) and data["transitions"].get("image"):
+        data["transitions"]["image"] = m(data["transitions"]["image"])
+    for cs in (data.get("cue_settings") or {}).values():
+        if isinstance(cs, dict) and cs.get("transition_image"):
+            cs["transition_image"] = m(cs["transition_image"])
+    for mask in ((data.get("outputs") or {}).get("masks") or {}).values():     # output_mask.py
+        if isinstance(mask, dict) and mask.get("image"):
+            mask["image"] = m(mask["image"])
     info = {}
     for old, entry in (data.get("media_info") or {}).items():
         new = m(old)

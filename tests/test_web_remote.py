@@ -87,7 +87,8 @@ def test_status_snapshot_from_the_controller(blind_ci):
     ci.cue_settings = {"1": {"notes": "slow"}}
     st = ci._build_web_status()
     assert st["live"] == {"number": 1, "name": "Cue 1", "cue_number": None} and not st["black"] and not st["edits_pending"]
-    assert st["cues"][1] == {"number": 2, "name": "Song", "has_media": True, "notes": "slow", "cue_number": None}
+    assert st["cues"][1] == {"number": 2, "name": "Song", "has_media": True, "notes": "slow", "cue_number": None,
+                             "timecode": None}
     assert [c["has_media"] for c in st["cues"][:4]] == [True, True, True, False]
     json.dumps(st)
     ci.transition_var.set("None")

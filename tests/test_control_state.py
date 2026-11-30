@@ -75,3 +75,30 @@ def test_failed_save_leaves_previous_show_file_intact(ci, tmp_path):
     assert ci._errors, "user must be told the save failed"
     with open(path) as f:
         assert f.read() == good
+
+
+def test_vsync_is_off_by_default_as_in_1_0(ci):
+    """1.1 keeps 1.0's default (off): on the owner's PC VSync on made 3 % of frames late."""
+    assert ci.use_vsync is False
+    os.makedirs(os.path.dirname(ci.config_path), exist_ok=True)
+    for stored in (False, True):                                       # written by 1.0: kept as it was
+        with open(ci.config_path, "w") as f:
+            json.dump({"use_vsync": stored, "render_mode": "opengl"}, f)
+        ci.use_vsync = None
+        ci._load_config()
+        assert ci.use_vsync is stored
+
+
+def test_the_release_candidates_vsync_is_turned_off_once(ci):
+    os.makedirs(os.path.dirname(ci.config_path), exist_ok=True)
+    with open(ci.config_path, "w") as f:
+        json.dump({"use_vsync": True, "defaults_version": 2}, f)       # 1.1-rc1 turned it on
+    ci._load_config()
+    assert ci.use_vsync is False
+    ci.use_vsync = True                                                # turned on again in Preferences
+    ci._save_config()
+    with open(ci.config_path) as f:
+        saved = json.load(f)
+    assert saved["use_vsync"] is True and saved["defaults_version"] == ci_mod.DEFAULTS_VERSION == 3
+    ci._load_config()
+    assert ci.use_vsync is True                                        # a choice now: it stays on

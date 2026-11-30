@@ -11,6 +11,9 @@ Off by default (Preferences > Remote control). When on, VisualDeck serves:
   POST /api/effect/<layer>/<input>/<value>          an input of the effect on that layer (1 = first)
   POST /api/display_effect/<display>/<input>/<value> the same for a display (0 = first); a color or a
                                     point as numbers separated by commas ("1,0.5,0")
+  POST /api/layer/<layer>/in | /api/layer/<layer>/out   a layer's entrance or exit now (1 = first; "all")
+  POST /api/tap | /api/bpm/<tempo>   Tap Tempo; set the tempo
+  POST /api/launch/<layer>/<cue> | /api/stop_layer/<layer>   clip launch mode: launch a cell; stop a layer
 
 Safety:
 - Listens on 127.0.0.1 unless "accept from the network" is on.
@@ -36,7 +39,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
-from remote_control import EFFECT_COMMANDS, effect_args, seconds_arg
+from remote_control import EFFECT_COMMANDS, effect_args, layer_args, seconds_arg
+from remote_control import parse as parse_osc
 
 log = logging.getLogger("visualdeck.web")
 
@@ -65,9 +69,18 @@ HTTP_REFERENCE = [
     ("POST /api/effect/<layer>/<input>/<value>", "As /visualdeck/effect over OSC; a color or a point as numbers "
                                                  "separated by commas (1,0.5,0)."),
     ("POST /api/display_effect/<display>/<input>/<value>", "As /visualdeck/display_effect over OSC."),
+    ("POST /api/layer/<layer>/in", "As /visualdeck/layer_in over OSC: that layer's entrance now (1 = first; "
+     "all for every layer)."),
+    ("POST /api/layer/<layer>/out", "As /visualdeck/layer_out over OSC: that layer's exit now."),
+    ("POST /api/tap", "As /visualdeck/tap over OSC: Tap Tempo."),
+    ("POST /api/bpm/<tempo>", "As /visualdeck/bpm over OSC: set the tempo (20 to 300)."),
+    ("POST /api/launch/<layer>/<cue>", "As /visualdeck/launch over OSC: clip launch mode, play that layer's "
+                                       "cell of that cue (both by position)."),
+    ("POST /api/stop_layer/<layer>", "As /visualdeck/stop_layer over OSC: clip launch mode, stop that layer."),
 ]
 
-SIMPLE = {"/api/go": "go", "/api/back": "back", "/api/blackout": "blackout", "/api/update": "update"}
+SIMPLE = {"/api/go": "go", "/api/back": "back", "/api/blackout": "blackout", "/api/update": "update",
+          "/api/tap": "tap"}
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -318,6 +331,25 @@ class WebRemote:
                         secs = seconds_arg(unquote(t))
                         if n.isdigit() and int(n) >= 1 and secs is not None:
                             cmd, arg = "start_from_at", (int(n), secs)
+                if cmd is None and self.path.startswith("/api/bpm/"):
+                    parsed = parse_osc("/visualdeck/bpm", [unquote(self.path[len("/api/bpm/"):])])
+                    if parsed is not None:
+                        cmd, arg = parsed
+                if cmd is None and self.path.startswith("/api/launch/"):
+                    parsed = parse_osc("/visualdeck/launch",
+                                       [unquote(x) for x in self.path[len("/api/launch/"):].split("/")])
+                    if parsed is not None:
+                        cmd, arg = parsed
+                if cmd is None and self.path.startswith("/api/stop_layer/"):
+                    parsed = parse_osc("/visualdeck/stop_layer", [unquote(self.path[len("/api/stop_layer/"):])])
+                    if parsed is not None:
+                        cmd, arg = parsed
+                if cmd is None and self.path.startswith("/api/layer/"):
+                    parts = self.path[len("/api/layer/"):].split("/")
+                    if len(parts) == 2 and parts[1] in ("in", "out"):
+                        parsed = layer_args(f"layer_{parts[1]}", [unquote(parts[0])])
+                        if parsed is not None:
+                            cmd, arg = parsed
                 for kind in EFFECT_COMMANDS:
                     if cmd is None and self.path.startswith(f"/api/{kind}/"):
                         parts = [unquote(x) for x in self.path[len(f"/api/{kind}/"):].split("/")]

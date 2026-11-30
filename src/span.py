@@ -20,7 +20,10 @@ per display, the rectangle of the canvas it shows, in canvas pixels. A part
 of another size than its display is scaled to fill the display (a zoom, or
 an LED processor's input). One display is enough: {"displays": [1],
 "overlap": 0, "canvas": [3840, 1080], "slices": {"1": [960, 0, 1920, 1080]}}.
-Parts may overlap or leave gaps; no blends are set for them.
+Parts may overlap or leave gaps; no blends are set for them. A part may be
+turned ("rotations": {"1": 90}: degrees clockwise on the canvas): its display
+shows that turned rectangle upright, for a projector or LED panel mounted on
+its side or a set piece at an angle.
 
 No GL or UI here.
 """
@@ -54,7 +57,16 @@ def _clean_slices(raw, disp):
             parts[str(i)] = [x, y, w, h]
     except (TypeError, ValueError, KeyError, AttributeError):
         return None
-    return [cw, ch], parts
+    rot = {}
+    raw_rot = raw.get("rotations") if isinstance(raw.get("rotations"), dict) else {}
+    for i in disp:
+        try:
+            r = float(raw_rot.get(str(i), 0.0))
+        except (TypeError, ValueError):
+            continue
+        if r == r and abs(r) != float("inf") and round(r % 360.0, 4) % 360.0:
+            rot[str(i)] = round(r % 360.0, 4)
+    return [cw, ch], parts, rot
 
 
 def clean(raw, n_monitors=None):
@@ -80,7 +92,10 @@ def clean(raw, n_monitors=None):
         got = _clean_slices(raw, disp) if disp else None
         if got is None:
             return None
-        return {"displays": disp, "overlap": 0, "canvas": got[0], "slices": got[1]}
+        out = {"displays": disp, "overlap": 0, "canvas": got[0], "slices": got[1]}
+        if got[2]:
+            out["rotations"] = got[2]
+        return out
     if len(disp) < 2:
         return None
     try:
@@ -127,7 +142,8 @@ def layout(monitors, span):
         for i in span["displays"]:
             x, y, w, h = span["slices"][str(i)]
             out[i] = {"rect": [x / cw, y / ch, (x + w) / cw, (y + h) / ch], "canvas": [cw, ch],
-                      "offset": x, "offset_y": y, "cell": None}
+                      "offset": x, "offset_y": y, "cell": None,
+                      "rotation": float((span.get("rotations") or {}).get(str(i), 0.0))}
         return (cw, ch), out
     cols, rows = grid(span)
     ov, ov_y = int(span["overlap"]), int(span.get("overlap_y", 0))
@@ -186,7 +202,9 @@ def describe(monitors, span):
             x, y, w, h = span["slices"][str(i)]
             m = monitors[i]
             scaled = "" if (w, h) == (m.width, m.height) else f", scaled to {m.width} \u00d7 {m.height}"
-            lines.append(f"Display {i}: x {x}\u2013{x + w}, y {y}\u2013{y + h}{scaled}")
+            turned = (span.get("rotations") or {}).get(str(i))
+            lines.append(f"Display {i}: x {x}\u2013{x + w}, y {y}\u2013{y + h}{scaled}" +
+                         (f", turned {turned:g}\u00b0" if turned else ""))
         return lines
     cols, rows = grid(span)
     lines = [f"Picture {cw} \u00d7 {ch}" + (f" ({cols} \u00d7 {rows} displays)" if rows > 1 else "")]

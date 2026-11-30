@@ -32,9 +32,15 @@ def test_help_lists_every_shortcut_and_the_guide_is_current():
 
 
 def test_help_names_real_menu_items():
+    import glob
     import inspect
     import control_interface
-    src = inspect.getsource(control_interface)
+    import editor
+    import plugin_ui
+    src = inspect.getsource(control_interface) + inspect.getsource(plugin_ui) + inspect.getsource(editor)
+    for f in glob.glob(os.path.join(os.path.dirname(__file__), "..", "plugins", "**", "*.*"), recursive=True):
+        if f.endswith((".py", ".json")):
+            src += open(f, encoding="utf-8").read()          # menus and names the shipped plugins add
     text = " ".join(help_content.topic_text(blocks) for _, blocks in help_content.TOPICS)
     for item in re.findall(r"› ([A-Z][\w ]+?…?)(?:[ ,.(]|$)", text):
         item = item.strip()
@@ -405,3 +411,28 @@ def test_output_health_buttons_stay_put_when_warnings_change(ui):
     assert where() == first
     win.event_generate('<Escape>', when='now')
     ci.root.update()
+
+
+def test_preferences_startup_page_writes_the_sign_in_entry_only_when_changed(ui, monkeypatch):
+    import autostart
+    ci = ui
+    for name in ("_initialize_render_engine", "_update_active_players", "_trigger_column", "_set_dirty_flag",
+                 "_restart_web", "_restart_remote", "_restart_audio", "_save_config"):
+        monkeypatch.setattr(ci, name, lambda *a, **k: None)
+    state, calls = {"on": False}, []
+    monkeypatch.setattr(autostart, "is_enabled", lambda: state["on"])
+    monkeypatch.setattr(autostart, "set_enabled", lambda on: calls.append(on) or (True, "ok"))
+    ci._prefs_page = "Startup"
+    win, save = _save_and_apply(ci)
+    checks = {str(w.cget("text")): w for w in _widgets(win) if w.winfo_class() == "TCheckbutton"}
+    start = checks[autostart.label()]
+    pres = checks["When it starts this way, run Presentation Mode if the show has it on"]
+    assert start.winfo_ismapped() and start.instate(["!selected"]) and pres.instate(["selected"])
+    save.invoke()
+    assert calls == [] and ci.autostart_presentation is True        # nothing changed, nothing written
+    win, save = _save_and_apply(ci)
+    checks = {str(w.cget("text")): w for w in _widgets(win) if w.winfo_class() == "TCheckbutton"}
+    checks[autostart.label()].invoke()
+    checks["When it starts this way, run Presentation Mode if the show has it on"].invoke()
+    save.invoke()
+    assert calls == [True] and ci.autostart_presentation is False

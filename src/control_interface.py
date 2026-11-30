@@ -3,6 +3,7 @@
 # src/control_interface.py
 # =====================================================================
 import os
+import signal
 import itertools
 import collections
 import copy
@@ -43,6 +44,8 @@ import project_schema
 import dmx_remote
 import edge_blend
 import midi_remote
+import midi_grid
+import midi_grid_ui
 import scheduler
 import ltc
 import timecode
@@ -62,6 +65,23 @@ from render_engine import PygameRenderEngine, OpenGLRenderEngine, transition_alp
     layer_trim
 import audio_engine
 import live_source
+import autostart
+import edition
+import plugins
+import plugin_ui
+import animation
+import transitions
+import output_mask
+import output_surfaces
+import tempo as tempo_mod
+import modulation
+import sound_input
+import video_outputs
+import text_media
+import text_ui
+import generators
+import generator_ui
+import backup as backup_mod
 import playback_copy
 import isf
 from pygame.locals import NOFRAME, DOUBLEBUF, OPENGL
@@ -99,9 +119,14 @@ SPLASH_VERSION_MARGIN_Y = 16       # Vertical margin from the bottom edge (px)
 VD_SHOW_VIDEO_OPTIMIZE_MENU = False      # hide "Optimize" on video right-click menu
 VD_SHOW_DELETE_FROM_DISK_MENU = False    # hide "Remove and DELETE FROM DISK"
 
+PLUGIN_TIMECODE_STALE = 1.0      # seconds: a plugin's timecode not fed for longer is not followed
+LAUNCH_LABELS = {"now": "At Once", "beat": "On the Next Beat", "bar": "On the Next Bar"}
+
+
 def _moving_effect(layer):
-    """True if the layer has a shader effect that changes by itself (isf.animated)."""
-    return any(isf.animated(fx['name']) for fx in isf.layer_stack(layer))
+    """True if the layer has a shader effect that changes by itself (isf.animated) or
+    follows the sound or the beat (modulation.py)."""
+    return any(isf.animated(fx['name']) or fx.get('follow') for fx in isf.layer_stack(layer))
 
 
 class RenderThread(threading.Thread):
@@ -109,10 +134,15 @@ class RenderThread(threading.Thread):
     def __init__(self, render_engine, command_queue, preview_queue, stop_event):
         super().__init__(daemon=True, name="RenderThread")
         self.re = render_engine
+        if not hasattr(render_engine, 'anim_keep'):          # stand-in engines in tests
+            render_engine.anim_keep = set()
+        self.clock = time.perf_counter                        # the animations' clock (tests set their own)
         self.command_queue = command_queue
         self.preview_queue = preview_queue
         self.stop_event = stop_event
         self.audio = None          # audio_engine.AudioEngine, set by the UI when audio is on
+        self.tempo = None          # tempo.Tempo and sound_input.SoundInput, set by the UI: the
+        self.sound = None          # signals effect inputs follow (modulation.py)
         # ── Adaptive performance state ──
         self._adaptive_levels = [60, 45, 30]   # target FPS choices
         self._level_idx = 0                    # start at 60
@@ -131,6 +161,14 @@ class RenderThread(threading.Thread):
         self.gc_stats = health.GcStats()      # installed while the thread runs
         self.preroll_events = collections.deque(maxlen=200)  # (t, wait_ms, timed_out)
         self.health_snapshot = None
+        # Layer animation (animation.py), by layer id (_anim_id): when its cue started
+        # (perf_counter, less a Start From time), the layers coming in or on the output,
+        # layers leaving with an exit (drawn on top until it ends), remote triggers.
+        self._anim_born = {}
+        self._anim_current = {}
+        self._anim_exiting = {}
+        self._anim_triggers = {}
+        self._drawn = None            # (layers, transition state) of the last frame, for the CPU preview
         self.current_render_state = {
             'layers': {},
             'target_monitor': None,
@@ -221,12 +259,23 @@ class RenderThread(threading.Thread):
                     self._report_error('cue preroll', e)
 
             state = self.current_render_state
-            current_layers = state.get('layers', {}) or {}
+            try:
+                draw_layers, draw_ts, animating = self._animate(state, self.clock())
+            except Exception as e:
+                self._report_error('animation', e)
+                draw_layers, draw_ts, animating = state.get('layers', {}) or {}, state['transition_state'], False
+            self._drawn = (draw_layers, draw_ts)
+            current_layers = draw_layers
             # A layer with a moving effect (it uses TIME) is redrawn every frame like a video.
             fx = getattr(self.re, 'draws_effects', False)
-            has_active_videos = any(is_streamed(layer.get('path')) or (fx and _moving_effect(layer))
-                                    for layer in current_layers.values()) \
+            has_active_videos = animating or any(is_streamed(layer.get('path')) or (fx and _moving_effect(layer))
+                                                 for layer in current_layers.values()) \
                 or (fx and bool(current_layers) and self.re.output_effects_moving)
+            if fx:
+                try:
+                    self.re.mod_signals = modulation.signals(self.sound, self.tempo)
+                except Exception as e:
+                    self._report_error('effect signals', e)
             t_after_cmd = time.perf_counter()
             phases['commands'] = t_after_cmd - t_cmd
             transition_active = state.get('transition_state', {}).get('active', False)
@@ -255,9 +304,9 @@ class RenderThread(threading.Thread):
                 t_render = time.perf_counter()
                 try:
                     self.re.render(
-                        state['layers'],
+                        draw_layers,
                         state['target_monitor'],
-                        transition_state=state['transition_state'],
+                        transition_state=draw_ts,
                         all_assigned_screens=state['all_assigned_screens']
                     )
                 except Exception as e:
@@ -353,6 +402,117 @@ class RenderThread(threading.Thread):
             pygame.display.quit()
         except Exception:
             pass
+
+    # -- layer animation (animation.py) -----------------------------------------------
+    @staticmethod
+    def _anim_id(layer):
+        """A layer's identity for its animation: its cue activation, row and file."""
+        return (layer.get('act'), layer.get('order'), layer.get('path'))
+
+    def _anim_note(self, state, now):
+        """The layers coming in or on the output are `state`'s; any that were and are no
+        longer, with an exit for leaving the cue, start it now (kept on top until it ends,
+        their decoders kept running: anim_keep)."""
+        ts = state.get('transition_state') or {}
+        src = (ts.get('to') or {}) if ts.get('active') else (state.get('layers') or {})
+        cur = {self._anim_id(l): l for l in src.values()}
+        for aid, layer in self._anim_current.items():
+            if aid in cur or aid in self._anim_exiting or aid not in self._anim_born:
+                continue
+            anim = animation.layer_anim(layer)
+            if animation.exits_on_leave(anim) or 'out' in self._anim_triggers.get(aid, {}):
+                self._anim_exiting[aid] = {'layer': layer, 't': now}
+                if is_streamed(layer.get('path')):
+                    self.re.anim_keep.add(self.re.source_key(layer))
+        self._anim_current = cur
+
+    def _animate(self, state, now):
+        """(layers, transition state, animating) to draw at `now`: animated layers changed
+        for this moment, exits of the cue that was left on top. Without any animation the
+        state's own dicts are returned (no copies)."""
+        self._anim_note(state, now)
+        ts = state.get('transition_state') or {'active': False}
+        layers = state.get('layers', {}) or {}
+        active = bool(ts.get('active'))
+        groups = [ts.get('from') or {}, ts.get('to') or {}] if active else [layers]
+        if not self._anim_exiting and not self._anim_triggers \
+                and not any(l.get('anim') for g in groups for l in g.values()):
+            if self._anim_born:
+                self._anim_born.clear()
+            return layers, ts, False
+        born = self._anim_born
+        seen = set()
+        moving = False
+
+        def one(layer):
+            nonlocal moving
+            aid = self._anim_id(layer)
+            seen.add(aid)
+            if aid not in born:
+                try:
+                    born[aid] = now - max(0.0, float(layer.get('anim_t0') or 0.0))
+                except (TypeError, ValueError):
+                    born[aid] = now
+            t0 = born[aid]
+            ex = self._anim_exiting.get(aid)
+            exit_t = ex['t'] - t0 if ex else None
+            trig = {k: v - t0 for k, v in self._anim_triggers.get(aid, {}).items()}
+            if not layer.get('anim') and not trig and exit_t is None:
+                return layer
+            moving = moving or animation.moving(layer, now - t0, exit_t, trig)
+            return animation.apply(layer, now - t0, exit_t, trig, layer.get('extent'))
+
+        over = {}
+        for aid, ex in list(self._anim_exiting.items()):
+            t0 = born.get(aid, ex['t'])
+            length = animation.exit_length(animation.layer_anim(ex['layer']))
+            if now - ex['t'] > length + 0.05:
+                self._anim_exiting.pop(aid)
+                self._anim_end_exit(ex['layer'])
+                continue
+            layer = one(ex['layer'])
+            over[f"exit{len(over)}"] = dict(layer, order=10000 + int(layer.get('order') or 0))
+            moving = True
+        if active:
+            new_ts = dict(ts)
+            new_ts['from'] = {k: one(l) for k, l in (ts.get('from') or {}).items()
+                              if self._anim_id(l) not in self._anim_exiting}
+            new_ts['to'] = {k: one(l) for k, l in (ts.get('to') or {}).items()}
+            if over:
+                new_ts['over'] = over
+            new_layers = layers
+        else:
+            new_ts = ts
+            new_layers = {k: one(l) for k, l in layers.items()}
+            new_layers.update(over)
+        for aid in [a for a in born if a not in seen]:
+            born.pop(aid, None)
+        for aid in [a for a in self._anim_triggers if a not in seen]:
+            self._anim_triggers.pop(aid, None)
+        return new_layers, new_ts, moving
+
+    def _anim_end_exit(self, layer):
+        """An exit ended: its decoder stops unless the output still shows that video."""
+        if not is_streamed(layer.get('path')):
+            return
+        key = self.re.source_key(layer)
+        self.re.anim_keep.discard(key)
+        if key not in self._video_keys(self.current_render_state) and key not in self.re.preroll_keep:
+            self.re.stop_players({key})
+
+    def _anim_trigger(self, row, which, now):
+        """A remote control plays a layer's entrance ('in') or exit ('out') now: `row`'s
+        layer of the cue on the output, or every layer (row None)."""
+        hit = False
+        for aid, layer in self._anim_current.items():
+            if row is not None and layer.get('order') != row:
+                continue
+            trig = self._anim_triggers.setdefault(aid, {})
+            if which == 'in':
+                trig.pop('out', None)
+            trig[which] = now
+            hit = True
+        return hit
 
     def _update_audio(self, state):
         """Tell the audio engine which videos sound and how loud: the layers on
@@ -541,15 +701,22 @@ class RenderThread(threading.Thread):
         # Only wait for videos that actually have a decoder (missing files have none).
         wanted = {k for k in videos(command.get('layers')) if k in self.re.active_players}
         t0 = time.perf_counter()
-        self._pending_cut = {'command': command, 'videos': wanted, 't0': t0,
-                             'deadline': t0 + self.PREROLL_TIMEOUT}
+        # A clip launched on the beat (clip launch mode) waits for its time ('at', perf_counter
+        # seconds, the tempo's clock); a video not ready by then still gets the usual wait.
+        at = command.get('at')
+        at = float(at) if isinstance(at, (int, float)) and at > t0 else None
+        self._pending_cut = {'command': command, 'videos': wanted, 't0': t0, 'at': at,
+                             'deadline': max(t0 + self.PREROLL_TIMEOUT, at or 0.0)}
 
     def _preroll_ready(self):
         pending = self._pending_cut
+        now = time.perf_counter()
+        if pending.get('at') is not None and now < pending['at']:
+            return False
         missing = [p for p in pending['videos'] if not self.re.has_frame(p)]
         if not missing:
             return True
-        if time.perf_counter() >= pending['deadline']:
+        if now >= pending['deadline']:
             log.warning("Cue preroll timed out waiting for: " + ", ".join(os.path.basename(p) for p in missing))
             pending['timed_out'] = True
             return True
@@ -565,11 +732,12 @@ class RenderThread(threading.Thread):
         outgoing = self.re.preroll_keep
         self.re.preroll_keep = set()
         self._release_held(pending['videos'])
-        state = {k: v for k, v in command.items() if k not in ('preroll', 'force_restart_paths')}
+        state = {k: v for k, v in command.items() if k not in ('preroll', 'force_restart_paths', 'at')}
         self.current_render_state.update(state)
+        self._anim_note(self.current_render_state, self.clock())   # exits of the cue left keep their decoders
         # Stop only the outgoing cue's players; preloads the UI started while
         # this cut was prerolling must survive.
-        self.re.stop_players(outgoing - self._video_keys(self.current_render_state))
+        self.re.stop_players(outgoing - self._video_keys(self.current_render_state) - self.re.anim_keep)
 
     def _run_fx_preview(self):
         """Collect a finished effect preview, then start the next one (one at a
@@ -606,13 +774,16 @@ class RenderThread(threading.Thread):
             self._release_held(self._pending_cut['videos'] & self._video_keys(command))
             self._pending_cut = None
             self.re.preroll_keep = set()
-            self.re.stop_players(abandoned - self._video_keys(command))
+            self.re.stop_players(abandoned - self._video_keys(command) - self.re.anim_keep)
         if action == 'render':
+            self.current_render_state.update(command)
+            self._anim_note(self.current_render_state, self.clock())
             if 'force_restart_paths' in command:
                 self.re.update_layers(command.get('layers', {}),
                                       force_restart_paths=command.get('force_restart_paths'))
-            self.current_render_state.update(command)
             return True
+        if action == 'anim_trigger':
+            return self._anim_trigger(command.get('row'), command.get('which'), self.clock())
         if action == 'update_layers':
             self.re.update_layers(command.get('layers', {}),
                                   force_restart_paths=command.get('force_restart_paths'))
@@ -646,6 +817,12 @@ class RenderThread(threading.Thread):
         if action == 'set_blends':
             self.re.set_output_blends(command.get('blends') or {})
             return True
+        if action == 'set_surfaces':
+            self.re.set_output_surfaces(command.get('surfaces') or {})
+            return True
+        if action == 'set_masks':
+            self.re.set_output_masks(command.get('masks') or {})
+            return True
         if action == 'set_meshes':
             self.re.set_output_meshes(command.get('meshes') or {})
             return True
@@ -654,6 +831,9 @@ class RenderThread(threading.Thread):
             return True
         if action == 'set_regions':
             self.re.set_output_regions(command.get('regions') or {})
+            return True
+        if action == 'set_taps':
+            self.re.set_output_taps(command.get('taps') or {})
             return True
         if action == 'stop':
             self.stop_event.set()
@@ -673,6 +853,9 @@ class RenderThread(threading.Thread):
         state = self.current_render_state
         layers = state.get('layers', {}) or {}
         ts = state.get('transition_state') or {}
+        drawn = getattr(self, '_drawn', None)
+        if drawn is not None:                             # as drawn: animated, with exits on top
+            layers, ts = drawn[0] or {}, drawn[1] or {}
         output_mode = state.get('output_mode')
         output_monitor = state.get('target_monitor')
         preview_target_monitor = 0 if output_mode == ControlInterface.MULTIPLE else output_monitor
@@ -727,12 +910,28 @@ class RenderThread(threading.Thread):
             if not parts:
                 return None
             size = parts[0][0].size
-            out = np.zeros((size[1], size[0], 4), dtype=np.float32)
-            for img, a in parts:
-                arr = np.asarray(img.convert('RGBA').resize(size), dtype=np.float32)
-                out[..., :3] += arr[..., :3] * (arr[..., 3:4] / 255.0) * a
-            out[..., 3] = 255.0
-            return Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8))
+            style = transitions.style_of(ts)
+            if style is not None:                 # a wipe, push, iris or image wipe (transitions.py)
+                def over_black(img):
+                    if img is None:
+                        return np.zeros((size[1], size[0], 3), np.uint8)
+                    arr = np.asarray(img.convert('RGBA').resize(size), dtype=np.float32)
+                    return (arr[..., :3] * (arr[..., 3:4] / 255.0) + 0.5).astype(np.uint8)
+                rgb = transitions.compose_u8(over_black(from_img), over_black(to_img), style,
+                                             transitions.progress(ts))
+                out = np.dstack([rgb.astype(np.float32), np.full(rgb.shape[:2], 255.0, np.float32)])
+            else:
+                out = np.zeros((size[1], size[0], 4), dtype=np.float32)
+                for img, a in parts:
+                    arr = np.asarray(img.convert('RGBA').resize(size), dtype=np.float32)
+                    out[..., :3] += arr[..., :3] * (arr[..., 3:4] / 255.0) * a
+                out[..., 3] = 255.0
+            img = Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8))
+            over = composite(ts.get('over') or {}) if ts.get('over') else None
+            if over is not None:                       # layers leaving with an exit, on top
+                img = img.convert('RGBA')
+                img.alpha_composite(over.convert('RGBA').resize(img.size))
+            return img
         return composite(layers)
 
     def _adaptive_update(self, last_frame_time: float, active_content: bool):
@@ -798,11 +997,14 @@ class TransitionThread(threading.Thread):
         # (ControlInterface._gui_animation_loop). This thread never calls Tk.
         self.completed = queue.Queue()
 
-    def start_transition(self, from_layers, to_layers, duration, target_col, routing=None, curve='linear'):
+    def start_transition(self, from_layers, to_layers, duration, target_col, routing=None, curve='linear',
+                         style=None):
         """Start a new transition. Call from the Tk thread; `routing` carries the
-        output settings so this thread never has to read Tk variables."""
+        output settings so this thread never has to read Tk variables. `style`: a
+        wipe, push, iris or image wipe (transitions.py), None for a fade."""
         with self.lock:
             self.curve = curve
+            self.style = style
             self.from_layers = from_layers
             self.to_layers = to_layers
             self.duration = max(float(duration), 1e-3)
@@ -844,6 +1046,7 @@ class TransitionThread(threading.Thread):
                     target_col = self.target_col
                     routing = dict(self.routing)
                     curve = getattr(self, 'curve', 'linear')
+                    style = getattr(self, 'style', None)
                 
                 # Run transition loop
                 last_progress = -1
@@ -862,6 +1065,8 @@ class TransitionThread(threading.Thread):
                                 'from': from_layers,
                                 'to': to_layers
                             }
+                            if style:
+                                transition_state['style'] = style
                             
                             self.ci.render_command_queue.put({
                                 'action': 'render',
@@ -928,6 +1133,13 @@ def _undo_step_op(fn):
             self._undo_note()
     return wrapper
 
+# Version of the machine settings' defaults: settings saved under an older one get the new
+# defaults where the old value was only the old default. 2: VSync on (1.1-rc1). 3: VSync off
+# again, as in 1.0: on the owner's PC VSync on made 3 % of the frames late against 0.4 % off
+# (soaks of 2026-11-28/29; frames waited for the 144 Hz compositor's next refresh).
+DEFAULTS_VERSION = 3
+
+
 class ControlInterface:
     NONE = 'None'
     MULTIPLE = 'Multiple'
@@ -941,13 +1153,46 @@ class ControlInterface:
     CONFIG_DIR = os.path.join(os.path.expanduser('~'), '.visualdeck')
     CONFIG_FILENAME = 'config.json'
 
-    def __init__(self, media_manager):
+    def __init__(self, media_manager, started_at_sign_in=False):
         self.mm = media_manager
         self.re = None
+        # Started by the operating system at sign-in (autostart.py, --autostart): nobody
+        # may be there, so start-up asks nothing (recovery, warnings) and, if the
+        # machine setting is on, runs the show's Presentation Mode.
+        self.started_at_sign_in = bool(started_at_sign_in)
+        self.autostart_presentation = True
+        # Tempo (tempo.py): one beat clock; its source and Carabiner's port are machine settings,
+        # the tempo itself is the show's.
+        self.tempo = tempo_mod.Tempo()
+        self.tempo_source = 'tap'
+        self.carabiner_port = tempo_mod.CARABINER_PORT
+        self._carabiner = None
+        # Plugins (plugins.py) and the edition (edition.py): loaded once at start.
+        self.plugins_disabled = []          # ids turned off in Window > Plugins (machine setting)
+        self.plugin_settings = {}           # {plugin id: {key: value}} (machine setting)
+        self.plugin_manager = None
+        self.license_status = edition.Status()
+        self._plugin_calls = queue.Queue()  # PluginApp.run_on_ui
+        self._plugin_program = None         # the (col, black) last told to plugins
+        self.video_outputs_cfg = []         # Window > Video Outputs (machine setting; video_outputs.clean)
+        # Window > Backup (backup.py), machine settings: 'off', 'main' (sends to the backup) or 'backup'
+        self.backup_role, self.backup_peer, self.backup_port = 'off', '', backup_mod.PORT
+        self._backup_sender = self._backup_listener = None
+        self._backup_following = True       # the backup follows the main computer until Take Over
+        self._backup_last = None            # the main's state the backup last acted on
+        self._backup_joined = True
+        self._backup_lost = False
+        self._backup_sent_key = None
+        self._backup_sent_at = 0.0
+        self._backup_hash = ''
+        self._cue_start_seq = 0             # counts cue starts (the backup's "act")
+        self._cue_started_at = time.monotonic()
+        self._video_outputs = video_outputs.VideoOutputs()
         self.render_mode = 'cpu'
         self.hw_accel = 'auto'
         self.use_pbo = True
-        self.use_vsync = False # Default to off for lower latency
+        self.use_vsync = False  # off, as in 1.0: steadier frame timing (DEFAULTS_VERSION); on in Preferences
+        self.frame_lock = False  # NVIDIA swap group / Quadro Sync (frame_lock.py), Performance Mode
         self.force_multithread = True
         # 'blind': edits to the live cue wait for Update Output; 'live': apply at once
         self.live_edit_mode = 'blind'
@@ -970,11 +1215,15 @@ class ControlInterface:
         self.ltc_device = ''             # audio input ('' = the first one)
         self.ltc_channel = 'Left'        # which input channel carries the LTC
         self._ltc = None
+        self.sound_device = ''           # audio input effects follow (sound_input.py); '' = off
+        self._sound = None
         self.edit_locked = False         # Show > Lock Editing (this session only)
         self.audio_device = ''           # audio output for video sound ('' = off), audio_engine.py
         self.audio_delay_ms = 0          # delay the sound to match a projector's picture delay
         self._audio = None
         self._midi = None
+        self.midi_grid = midi_grid.clean(None)   # a pad controller as the grid (machine setting)
+        self._midi_lights = None
         # DMX (Art-Net / sACN) from a lighting console (machine settings): off by default.
         self.dmx_enabled = False
         self.dmx_protocol = 'artnet'
@@ -1273,6 +1522,7 @@ class ControlInterface:
         self.cell_positions = new_positions
         self.layer_names = new_layer_names
         self.layer_screens = new_layer_screens
+        self.layer_extra_screens = {str(rmap(int(k))): v for k, v in self.layer_extra_screens.items()}
         self._remap_program(row_map=rmap)
 
         # Invalidate all columns because layer reordering changes per-column z-order and cached transforms
@@ -1366,9 +1616,25 @@ class ControlInterface:
         self.layer_names = {str(i): f'Layer {i+1}' for i in range(self.ROWS)}
         self.gui_monitor_index = 0
         self.layer_screens = {}
+        self.layer_extra_screens = {}     # row -> more displays the layer is also on (Multiple mode)
+        self.text_media = {}              # text picture path -> its spec (text_media.py), saved with the show
+        self.anim_presets = {}            # name -> layer animation (animation.py), saved with the show
+        self.plugin_data = {}             # plugin id -> its own data (PluginAPI.show_data), saved with the show
+        self.launch_quantize = 'now'      # clip launches: now, on the next beat or bar (tempo.QUANTA)
+        # Clip launch mode (Show › Clip Launch Mode, saved with the show): each layer plays the
+        # clip last launched on it, from any cue column. _clips: {row: {'col': its column, or
+        # None for a row being stopped, 'at': when it starts (tempo clock), 'prev': the column
+        # it played before}}; _clip_at: the launch time the render thread is waiting for.
+        self.clip_mode = False
+        self._clips = {}
+        self._clip_at = 0.0
+        # The show default's options for Wipe, Push, Iris and Image Wipe (transitions.py)
+        self.transition_options = {'from': 'left', 'soft': transitions.DEFAULT_SOFT}
         self.output_warps = {}           # str(display index) -> 4 corners (output_warp), saved with the show
         self.output_blends = {}          # str(display index) -> edge blend dict (edge_blend), saved with the show
         self.output_meshes = {}          # str(display index) -> mesh warp dict (mesh_warp), saved with the show
+        self.output_masks = {}           # str(display index) -> mask picture (output_mask), saved with the show
+        self.output_surfaces = {}        # str(display index) -> its surfaces (output_surfaces), saved with the show
         self.output_effects = {}         # str(display index) -> shader effect (isf.clean), saved with the show
         self.output_span = None          # {'displays': [...], 'overlap': px} for Output: Span (span.py), saved
         self._regions_sent = {}
@@ -1412,6 +1678,7 @@ class ControlInterface:
         T.apply(self.root)   # fonts, palette, flat controls (ui_theme.py)
         self.root.configure(bg=T.BG)
         self.root.protocol("WM_DELETE_WINDOW", self._on_exit)
+        self._install_signal_handlers()
         self._update_title()
 
         # Hide main UI until ready
@@ -1535,6 +1802,7 @@ class ControlInterface:
         # ---- Build UI (still hidden) ----
         self.root.geometry('1200x700')
         self._load_config()
+        self._load_plugins()
         self._build_menu()
 
         self.pan = PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -1606,11 +1874,17 @@ class ControlInterface:
             self._startup_inhibit_triggers = False
             self._restart_remote()
             self._restart_web()
-            self._restart_midi()
+            self._restart_tempo()                 # (restarts MIDI too when it is on)
             self._restart_ltc()
+            self._restart_sound()
+            self._restart_midi_grid_lights()
             self._restart_dmx()
             self._restart_dmx_out()
             self._restart_audio()
+            if self.plugin_manager is not None:
+                self.plugin_manager.start_controls()
+            self._apply_video_outputs()
+            self._restart_backup()
             self.root.after(self.AUTOSAVE_PERIOD_MS, self._autosave_tick)
             self.root.after(self.DISPLAY_POLL_MS, self._display_poll_tick)
             self.root.after(1000, self._schedule_tick)
@@ -1646,6 +1920,7 @@ class ControlInterface:
 
                 def _lift_inhibit():
                     self._startup_inhibit_triggers = False
+                    self._resume_after_sign_in()
                 self.root.after(200, _lift_inhibit)
 
             self.root.after(10, _finish_show)
@@ -1688,6 +1963,9 @@ class ControlInterface:
         im = Menu(menubar, tearoff=0)
         im.add_command(label='Add Media to Project…', command=self._menu_add, accelerator=acc('add_media'))
         im.add_command(label='Add Live Source…', command=self._open_live_source_dialog)
+        im.add_command(label='Add Generator…', command=self._open_generator_dialog)
+        im.add_command(label='Add Text…', command=lambda: text_ui.open_text_dialog(self))
+        im.add_command(label='Surtitles…', command=lambda: text_ui.open_surtitles_dialog(self))
         im.add_separator()
         im.add_command(label='Cue', command=self._add_cue, accelerator=acc('add_cue'))
         im.add_command(label='Layer', command=self._add_layer, accelerator=acc('add_layer'))
@@ -1715,6 +1993,17 @@ class ControlInterface:
         self._lock_var = tk.BooleanVar(value=getattr(self, 'edit_locked', False))
         sm.add_checkbutton(label='Lock Editing', variable=self._lock_var, accelerator=acc('lock'),
                            command=lambda: self._set_edit_lock(self._lock_var.get()))
+        sm.add_command(label='Take Over From Main', command=self._take_over, accelerator=acc('take_over'))
+        sm.add_command(label='Tap Tempo', command=self._tap_tempo, accelerator=acc('tap'))
+        self.clip_mode_var = tk.BooleanVar(value=self.clip_mode)
+        sm.add_checkbutton(label='Clip Launch Mode', variable=self.clip_mode_var,
+                           command=lambda: self._set_clip_mode(self.clip_mode_var.get()))
+        self.launch_var = tk.StringVar(value=self.launch_quantize)
+        lm = Menu(sm, tearoff=0)
+        for q, label in LAUNCH_LABELS.items():
+            lm.add_radiobutton(label=label, value=q, variable=self.launch_var,
+                               command=lambda q=q: self._set_launch_quantize(q))
+        sm.add_cascade(label='Launch Clips', menu=lm)
         menubar.add_cascade(label='Show', menu=sm)
 
         wm = Menu(menubar, tearoff=0)
@@ -1731,6 +2020,18 @@ class ControlInterface:
         wm.add_command(label='Output Effects…', command=self._open_output_effects)
         wm.add_command(label='Span Displays…', command=self._open_span)
         wm.add_command(label='Output Presets…', command=self._open_output_presets)
+        wm.add_separator()
+        wm.add_command(label='Video Outputs…', command=self._open_video_outputs)
+        wm.add_command(label='Backup…', command=self._open_backup)
+        wm.add_command(label='Plugins…', command=self._open_plugins)
+        wm.add_command(label='MIDI Grid…', command=lambda: midi_grid_ui.open_midi_grid(self))
+        items = self.plugin_manager.menu_items if self.plugin_manager is not None else []
+        if items:
+            pm = Menu(wm, tearoff=0)
+            for it in items:
+                pm.add_command(label=it['label'], command=lambda it=it: self.plugin_manager.call(
+                    it['plugin'], f"menu {it['label']}", it['callback']))
+            wm.add_cascade(label='Plugin Tools', menu=pm)
         menubar.add_cascade(label='Window', menu=wm)
 
         hm = Menu(menubar, tearoff=0)
@@ -1739,6 +2040,7 @@ class ControlInterface:
         hm.add_separator()
         hm.add_command(label='Open Log Folder', command=self._open_log_folder)
         hm.add_command(label='Soak Test…', command=self._open_soak)
+        hm.add_command(label='License…', command=self._open_license)
         hm.add_command(label='About VisualDeck', command=lambda: self._open_help('About VisualDeck'))
         menubar.add_cascade(label='Help', menu=hm)
         
@@ -1857,7 +2159,7 @@ class ControlInterface:
             'save': self._save_project, 'save_as': self._save_project_as, 'relink': self._open_relink_dialog,
             'preferences': self._open_preferences, 'add_media': self._menu_add, 'add_cue': self._add_cue,
             'add_layer': self._add_layer, 'help': self._open_help, 'undo': self._undo, 'redo': self._redo,
-            'lock': self._toggle_edit_lock,
+            'lock': self._toggle_edit_lock, 'take_over': self._take_over, 'tap': self._tap_tempo,
         }
         for n in range(1, 10):
             acts[f'goto_{n}'] = (lambda n=n: self._go_to_cue(n - 1))
@@ -2030,9 +2332,116 @@ class ControlInterface:
         text.configure(state='disabled')
 
     def _open_log_folder(self):
+        import logging_setup
+        self._open_folder(logging_setup.log_dir(), "Open Log Folder")
+
+    # -- plugins and the edition (plugins.py, edition.py, plugin_ui.py) ----------------------
+    def _load_plugins(self):
+        """Read the license and load the plugins, once at start (before the menus)."""
         try:
-            import logging_setup
-            d = logging_setup.log_dir()
+            self.license_status = edition.load(edition.default_path(self.CONFIG_DIR))
+        except Exception:  # noqa: BLE001 - a license problem never stops VisualDeck
+            log.exception("Reading the license failed")
+            self.license_status = edition.Status()
+        log.info(f"Edition: {self.license_status.summary()}"
+                 + ("" if self.license_status.professional or self.license_status.path is None
+                    else f" (license file not used: {self.license_status.reason})"))
+        mgr = plugins.PluginManager(dirs=[plugins.builtin_dir(), plugins.user_dir(self.CONFIG_DIR)],
+                                    disabled=self.plugins_disabled, saved_settings=self.plugin_settings,
+                                    edition=self.license_status, app=plugin_ui.PluginApp(self),
+                                    reserved_schemes=live_source.SCHEMES)
+        try:
+            mgr.load_all()
+        except Exception:  # noqa: BLE001
+            log.exception("Loading plugins failed")
+        self.plugin_manager = mgr
+        plugins.ACTIVE = mgr
+        live_source.PLUGIN_SCHEMES.clear()
+        for scheme, src in mgr.sources.items():
+            live_source.register_scheme(scheme, src['label'])
+        isf.PLUGIN_DIRS[:] = mgr.effects_folders
+        isf.forget()
+
+    def _plugin_emit(self, event, **details):
+        mgr = self.plugin_manager
+        if mgr is not None and mgr.handlers.get(event):
+            mgr.emit(event, **details)
+
+    def _plugin_program_changed(self):
+        """After _set_program: tell plugins when the output went black (a blackout,
+        or a fade to black that ended; not a test pattern)."""
+        prog = self._program or {}
+        black = prog.get('col') is None and not prog.get('fixed_screens')
+        if black and self._plugin_program is not True and self._ui_ready:
+            self._plugin_emit('blackout')
+        self._plugin_program = black
+
+    def _cue_started(self, col):
+        """A cue started on the output (GO, a cut, a click, a follow, a remote or
+        Start From): tell plugins and run its cue actions. Not when a show is
+        opened or VisualDeck starts: those show the cue, they do not start it."""
+        if col is not None:
+            self._cue_start_seq += 1                 # the backup machine follows these (backup.py)
+            self._cue_started_at = time.monotonic()
+        if col is None or not self._ui_ready or getattr(self, '_opening_show', False):
+            return
+        mgr = self.plugin_manager
+        if mgr is None:
+            return
+        number = self._cue_number(col)
+        name = self.cue_names.get(str(col), f'Cue {col + 1}')
+        if mgr.handlers.get('cue'):
+            mgr.emit('cue', col=col, position=col + 1, number=number, name=name)
+        acts = (self.cue_settings.get(str(col)) or {}).get('actions') or []
+        if acts:
+            self._run_cue_actions(acts, {'col': col, 'position': col + 1, 'number': number, 'name': name})
+
+    def _run_cue_actions(self, actions, context):
+        """Each action on the actions thread, in order (one cue's actions never overlap each other)."""
+        mgr = self.plugin_manager
+        runnable = []
+        for a in actions:
+            entry = mgr.cue_actions.get(a.get('kind'))
+            if entry is None:
+                log.warning(f"Cue {context['number'] or context['position']}: action {a.get('kind')} skipped "
+                            f"(its plugin is not running)")
+                continue
+            runnable.append((entry, dict(a.get('params') or {})))
+        if not runnable:
+            return
+        if getattr(self, '_action_executor', None) is None:
+            self._action_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='CueActions')
+
+        def run_all():
+            for entry, params in runnable:
+                ok, _ = mgr.call(entry['plugin'], f"cue action {entry['label']}", entry['run'], params, dict(context))
+                log.info(f"Cue {context['number'] or context['position']}: {entry['label']} "
+                         f"{'done' if ok else 'failed'}")
+        self._action_executor.submit(run_all)
+
+    def _plugins_status(self):
+        mgr = self.plugin_manager
+        if mgr is None or not mgr.plugins:
+            return {}
+        return {'line': mgr.health_line(), 'problems': mgr.problems()}
+
+    def _open_plugins(self):
+        return plugin_ui.open_plugins_window(self)
+
+    def _apply_video_outputs(self):
+        """Start and stop video outputs to match the settings, and tell the render engine."""
+        taps = self._video_outputs.apply(self.video_outputs_cfg, self.plugin_manager)
+        self.render_command_queue.put({'action': 'set_taps', 'taps': taps})
+
+    def _open_video_outputs(self):
+        return plugin_ui.open_video_outputs_window(self)
+
+    def _open_license(self):
+        return plugin_ui.open_license_window(self)
+
+    def _open_folder(self, d, title="Open Folder"):
+        """Show a folder in the system's file manager."""
+        try:
             if sys.platform == 'win32':
                 os.startfile(d)  # noqa: S606
             elif sys.platform == 'darwin':
@@ -2040,7 +2449,7 @@ class ControlInterface:
             else:
                 subprocess.Popen(['xdg-open', d])
         except Exception as e:  # noqa: BLE001
-            messagebox.showerror("Open Log Folder", f"Could not open the log folder: {e}", parent=self.root)
+            messagebox.showerror(title, f"Could not open {d}: {e}", parent=self.root)
 
     def _on_space_go(self, event):
         """Global spacebar handler -> trigger GO unless user is typing/selecting."""
@@ -2139,10 +2548,52 @@ class ControlInterface:
                 return
         self.gui_monitor_index = 0
 
-    def _on_exit(self):
-        if not self._check_before_closing_project():
+    def _install_signal_handlers(self):
+        """Linux and macOS: SIGTERM and SIGHUP close VisualDeck (_on_terminate). SDL's own handler,
+        which turned SIGTERM into a quit event nobody read, is kept out (SDL_NO_SIGNAL_HANDLERS,
+        set in app.py before SDL starts)."""
+        if sys.platform == 'win32':
+            return
+
+        def handler(signum, _frame):
+            try:
+                self.root.after(0, lambda: self._on_terminate(signum))
+            except Exception:  # noqa: BLE001 - no window (yet): leave as the signal says
+                raise SystemExit(128 + signum)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):            # not the main thread (tests)
+                pass
+
+    def _on_terminate(self, signum=None):
+        """Linux and macOS: SIGTERM or SIGHUP (a shutdown, a logout, `kill`): close without asking;
+        unsaved changes are kept in the autosave, which is offered at the next start."""
+        if getattr(self, '_terminating', False):
+            return
+        self._terminating = True
+        name = {getattr(signal, 'SIGTERM', None): 'SIGTERM', getattr(signal, 'SIGHUP', None): 'SIGHUP'}.get(
+            signum, str(signum))
+        kept = None
+        try:
+            kept = self._autosave_now()
+        except Exception:  # noqa: BLE001 - closing goes on
+            log.exception("Autosave before closing failed")
+        log.warning(f"{name}: closing without asking" + (f"; unsaved changes kept in {kept}" if kept else ""))
+        self._on_exit(ask=False)
+
+    def _on_exit(self, ask=True):
+        if ask and not self._check_before_closing_project():
             return
         self._soak_stop("app closed")                # a running soak test keeps its summary
+        self._plugin_emit('shutdown')
+        if self.plugin_manager is not None:
+            self.plugin_manager.stop_controls()
+        if getattr(self, '_action_executor', None) is not None:
+            self._action_executor.shutdown(wait=False, cancel_futures=True)
+        self.render_command_queue.put({'action': 'set_taps', 'taps': {}})
+        self._video_outputs.stop_all()
+        self._stop_backup()
         if self.presentation_timer:
             self.root.after_cancel(self.presentation_timer)
         self.proxy_executor.shutdown(wait=False)
@@ -2150,7 +2601,13 @@ class ControlInterface:
         self._stop_remote()
         self._stop_web()
         self._stop_midi()
+        if self._carabiner is not None:
+            self._carabiner.stop()
         self._stop_ltc()
+        self._stop_sound()
+        if self._midi_lights is not None:
+            self._midi_lights.stop()
+            self._midi_lights = None
         self._stop_dmx()
         if self._dmx_out is not None:
             self._dmx_out.stop()
@@ -2218,17 +2675,23 @@ class ControlInterface:
             raise ValueError(f"Unknown render mode: {self.render_mode}")
 
         self.re.force_multithread = self.force_multithread
+        self.re.frame_lock = self.frame_lock and self.render_mode == 'opengl'
         self.re.set_output_warps(self.output_warps)    # before the render thread uses the engine
         self.re.set_output_blends(self.output_blends)
         self.re.set_output_meshes(self.output_meshes)
+        self.re.set_output_masks(self.output_masks)
+        self.re.set_output_surfaces(self.output_surfaces)
         self.re.set_output_effects(self.output_effects)
         self._regions_sent = self._span_regions()
         self.re.set_output_regions(self._regions_sent)
+        self.re.set_output_taps(self._video_outputs.taps())
         self.render_thread = RenderThread(
             self.re, self.render_command_queue,
             self.render_preview_queue, self.render_stop_event
         )
         self.render_thread.audio = getattr(self, '_audio', None)
+        self.render_thread.tempo = self.tempo
+        self.render_thread.sound = getattr(self, '_sound', None)
         self.render_thread.start()
         self._warm_effects()
 
@@ -2448,16 +2911,22 @@ class ControlInterface:
         del self._test_state
 
     # Preferences pages (the list on the left) and the line under each page's title.
-    PREFS_PAGES = ("Editing the live cue", "Remote control", "Audio", "Rendering", "Video decoding")
+    PREFS_PAGES = ("Editing the live cue", "Remote control", "Audio", "Tempo", "Rendering", "Video decoding",
+                   "Startup")
     PREFS_NOTES = {
         "Editing the live cue": "What happens when you change the cue that is on the output.",
         "Remote control": "Control VisualDeck from other programs, consoles, phones and timecode. "
                           "All are off by default.",
         "Audio": "Where the sound of videos plays, and how much it waits for the picture.",
+        "Tempo": "Where the show's beat comes from (taps, MIDI clock or an Ableton Link session), and the "
+                 "sound that effects can follow.",
         "Rendering": "How the output is drawn. Changing it restarts the output (the live cue starts "
                      "again) when you press Save and Apply.",
         "Video decoding": "How videos are decoded. Changing it restarts the output (the live cue starts "
                           "again) when you press Save and Apply.",
+        "Startup": "For a computer that runs a show by itself: VisualDeck comes back after a restart or a "
+                   "power cut. It always opens the last show, with its output and the cue that was live "
+                   "when the show was saved.",
     }
 
     def _open_preferences(self):
@@ -2473,6 +2942,7 @@ class ControlInterface:
         # Tkinter variables for the options
         use_pbo_var = tk.BooleanVar(value=self.use_pbo)
         use_vsync_var = tk.BooleanVar(value=self.use_vsync)
+        frame_lock_var = tk.BooleanVar(value=self.frame_lock)
         force_multithread_var = tk.BooleanVar(value=self.force_multithread)
         live_edit_var = tk.StringVar(value=self.live_edit_mode)
 
@@ -2607,6 +3077,66 @@ class ControlInterface:
                   text=(audio_err or "Each video's Volume is in the position editor. Videos at a speed other "
                                      "than 1\u00d7 play silent.")).pack(anchor='w', pady=(4, 0))
 
+        # --- Tempo (tempo.py) ---
+        tempo_lf = ttk.Frame(pages["Tempo"])
+        tempo_lf.pack(fill='x')
+        tempo_src_var = tk.StringVar(value=self.tempo_source)
+        for src in tempo_mod.SOURCES:
+            ttk.Radiobutton(tempo_lf, text=tempo_mod.SOURCE_LABELS[src], variable=tempo_src_var,
+                            value=src).pack(anchor='w', padx=5, pady=2)
+        cport_row = ttk.Frame(tempo_lf)
+        cport_row.pack(anchor='w', padx=(25, 5), pady=2)
+        ttk.Label(cport_row, text="Carabiner port").pack(side='left')
+        carabiner_port_var = tk.StringVar(value=str(self.carabiner_port))
+        ttk.Entry(cport_row, textvariable=carabiner_port_var, width=7).pack(side='left', padx=(6, 0))
+        ttk.Label(tempo_lf, foreground=T.MUTED, wraplength=440, justify='left',
+                  text="MIDI clock comes in on the MIDI input of Remote control (turn MIDI on there): Start puts "
+                       "the beat at 1, Stop holds it. Ableton Link needs Carabiner, a free program from Deep "
+                       "Symmetry that joins the Link session on this computer; start it before VisualDeck "
+                       "(VisualDeck connects to it on the port above and tries again every 2 s). With either, "
+                       "the tempo under the preview shows where it comes from and taps change nothing."
+                  ).pack(anchor='w', padx=5, pady=(8, 0))
+        sound_lf = ttk.LabelFrame(pages["Tempo"], text="Sound for effects", padding=(10, 5))
+        sound_lf.pack(fill='x', pady=(12, 0))
+        sound_names, sound_err = ltc.capture_device_names()
+        sound_choices = [sound_input.OFF, sound_input.DEFAULT_DEVICE] + sound_names
+        if self.sound_device and self.sound_device not in sound_choices:
+            sound_choices.append(self.sound_device)
+        sound_var = tk.StringVar(value=self.sound_device or sound_input.OFF)
+        sound_row = ttk.Frame(sound_lf)
+        sound_row.pack(anchor='w', fill='x')
+        ttk.Label(sound_row, text="Audio input").pack(side='left')
+        ttk.Combobox(sound_row, textvariable=sound_var, values=sound_choices, state='readonly',
+                     width=32).pack(side='left', padx=(6, 0))
+        ttk.Label(sound_lf, foreground=T.MUTED, wraplength=420, justify='left',
+                  text=(sound_err or "Effect inputs set to follow Level, Bass, Mid or Treble move with the sound "
+                                     "coming into this input: a line in from the sound desk, a microphone, or a "
+                                     "loopback device for what this computer plays. Each has its own automatic "
+                                     "gain. Off: they rest where their sliders are.")
+                  ).pack(anchor='w', pady=(4, 0))
+
+        # --- Startup (autostart.py) ---
+        start_lf = ttk.Frame(pages["Startup"])
+        start_lf.pack(fill='x')
+        start_was = autostart.is_enabled()
+        start_var = tk.BooleanVar(value=start_was)
+        start_pres_var = tk.BooleanVar(value=self.autostart_presentation)
+        start_cb = ttk.Checkbutton(start_lf, text=autostart.label(), variable=start_var)
+        start_cb.pack(anchor='w', padx=5, pady=2)
+        CreateToolTip(start_cb, "Adds VisualDeck to the programs your account starts when you sign in"
+                                + (" (Task Manager › Startup apps lists it)" if sys.platform == 'win32' else "")
+                                + ". No other setting is changed.")
+        start_pres_cb = ttk.Checkbutton(start_lf, variable=start_pres_var,
+                                        text="When it starts this way, run Presentation Mode if the show has it on")
+        start_pres_cb.pack(anchor='w', padx=(25, 5), pady=2)
+        CreateToolTip(start_pres_cb, "The show's Presentation Mode (Enable, under the preview) then starts by "
+                                     "itself, as if GO were pressed. Started by hand, VisualDeck waits for GO.")
+        ttk.Label(start_lf, foreground=T.MUTED, wraplength=440, justify='left',
+                  text="Started this way, VisualDeck asks nothing: unsaved changes found from before are kept "
+                       "for the next time you open the show. The computer must also sign in by itself, which "
+                       "is a setting of the operating system.").pack(anchor='w', padx=5, pady=(8, 0))
+        self._help_link(start_lf, "Starting with the computer", bg=None).pack(anchor='w', padx=5, pady=(4, 0))
+
         # --- Rendering Backend Section ---
         render_page = pages["Rendering"]
         mode_lf = ttk.LabelFrame(render_page, text="Rendering Backend", padding=(10, 5))
@@ -2631,6 +3161,13 @@ class ControlInterface:
         vsync_check.pack(anchor='w', padx=5, pady=2)
         CreateToolTip(vsync_check, "Synchronizes framerate to your monitor's refresh rate to prevent screen tearing. May introduce input latency.")
         
+        lock_check = ttk.Checkbutton(advanced_lf, text="Frame lock (NVIDIA swap group, Quadro Sync)",
+                                     variable=frame_lock_var)
+        lock_check.pack(anchor='w', padx=5, pady=2)
+        CreateToolTip(lock_check, "Swaps the output's frames together with the other displays and computers in "
+                                  "NVIDIA's swap group: with a Quadro Sync card, across computers and to house "
+                                  "sync. Needs an NVIDIA professional GPU; Output Health says whether it locked.")
+
         multithread_check = ttk.Checkbutton(advanced_lf, text="Force Multi-threaded Decoding", variable=force_multithread_var)
         multithread_check.pack(anchor='w', padx=5, pady=2)
         CreateToolTip(multithread_check, "Tells the video decoder to use multiple CPU threads. Can improve performance for high-resolution video, but may be unstable.")
@@ -2713,12 +3250,13 @@ class ControlInterface:
             # the show file stores (render mode, hardware decoding) mark the show changed:
             # turning on a remote during a show must not touch the output or the show.
             render_before = (self.render_mode, self.hw_accel, self.use_pbo, self.use_vsync,
-                             self.force_multithread)
+                             self.force_multithread, self.frame_lock)
             self.render_mode = render_mode_var.get()
             self.hw_accel = hw_accel_var.get()
             self.use_pbo = use_pbo_var.get()
             self.use_vsync = use_vsync_var.get()
             self.force_multithread = force_multithread_var.get()
+            self.frame_lock = frame_lock_var.get()
             self.live_edit_mode = live_edit_var.get()
             try:
                 port = int(osc_port_var.get())
@@ -2753,6 +3291,27 @@ class ControlInterface:
             if (new_audio, delay) != (self.audio_device, self.audio_delay_ms):
                 self.audio_device, self.audio_delay_ms = new_audio, delay
                 self._restart_audio()
+            try:
+                cport = int(carabiner_port_var.get())
+                if not 1 <= cport <= 65535:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Tempo", "Carabiner's port must be a number from 1 to 65535.", parent=pref_win)
+                return
+            if (tempo_src_var.get(), cport) != (self.tempo_source, self.carabiner_port):
+                self.tempo_source, self.carabiner_port = tempo_src_var.get(), cport
+                self._restart_tempo()
+            new_sound = '' if sound_var.get() == sound_input.OFF else sound_var.get()
+            if new_sound != self.sound_device:
+                self.sound_device = new_sound
+                self._restart_sound()
+            self.autostart_presentation = start_pres_var.get()
+            if start_var.get() != start_was:
+                ok, msg = autostart.set_enabled(start_var.get())
+                (log.info if ok else log.warning)(msg)
+                if not ok:
+                    messagebox.showerror("Startup", msg, parent=pref_win)
+                    return
             web_changed = (self.web_enabled, self.web_port, self.web_network) != \
                 (web_enabled_var.get(), wport, web_network_var.get())
             self.web_enabled, self.web_port, self.web_network = web_enabled_var.get(), wport, web_network_var.get()
@@ -2761,7 +3320,8 @@ class ControlInterface:
 
             log.info(f"Preferences saved. Live cue edits: {self.live_edit_mode}.")
             log.info(f"Preferences saved. Mode: {self.render_mode}, PBO: {self.use_pbo}, VSync: {self.use_vsync}")
-            render_after = (self.render_mode, self.hw_accel, self.use_pbo, self.use_vsync, self.force_multithread)
+            render_after = (self.render_mode, self.hw_accel, self.use_pbo, self.use_vsync, self.force_multithread,
+                            self.frame_lock)
             if render_after[:2] != render_before[:2]:
                 self._set_dirty_flag()               # the show stores these two
             self._save_config()
@@ -2823,6 +3383,15 @@ class ControlInterface:
 
         # Output health indicator (replaces the plain FPS label), twice a second
         now_t = time.perf_counter()
+        if now_t - getattr(self, '_last_tempo_ui', 0.0) >= 0.066:
+            self._last_tempo_ui = now_t
+            try:
+                self._update_tempo_ui()
+                if self.clip_mode or getattr(self, '_clip_borders', None):
+                    self._update_clip_ui()
+                self._update_midi_lights()
+            except Exception:
+                log.exception("Tempo display update failed")
         if now_t - getattr(self, '_last_clock_ui', 0.0) >= 0.25:
             self._last_clock_ui = now_t
             try:
@@ -2840,7 +3409,7 @@ class ControlInterface:
                 self._refresh_follow_label()
             except Exception:
                 log.exception("Follow countdown update failed")
-            if self._web is not None:
+            if self._web is not None or self.plugin_manager is not None:     # plugins read it too
                 try:
                     self._web_status = self._build_web_status()
                 except Exception:
@@ -3193,8 +3762,14 @@ class ControlInterface:
         controls_container.columnconfigure(1, weight=1)
         Label(controls_container, text="Transition:", fg='white', bg=T.BG).grid(row=0, column=0, sticky='w', pady=2)
         self.transition_var = tk.StringVar(value='Fade')
-        self.transition_dropdown = ttk.Combobox(controls_container, textvariable=self.transition_var, values=[self.NONE, 'Fade', 'Smooth Fade', 'Dip to Black'], state='readonly', width=15)
+        self.transition_dropdown = ttk.Combobox(controls_container, textvariable=self.transition_var,
+                                                values=list(project_schema.TRANSITION_TYPES), state='readonly', width=15)
         self.transition_dropdown.grid(row=0, column=1, sticky='ew', padx=5)
+        self.transition_options_btn = ttk.Button(controls_container, text="Options\u2026", width=8,
+                                                 command=self._open_transition_options)
+        self.transition_options_btn.grid(row=0, column=2, sticky='w')
+        CreateToolTip(self.transition_options_btn, "Wipe, Push, Iris and Image Wipe: the side the new cue comes "
+                                                   "from, the soft edge, the picture of an image wipe.")
         self.transition_dropdown.bind('<<ComboboxSelected>>', self._on_transition_select)
         Label(controls_container, text="Timing:", fg='white', bg=T.BG).grid(row=1, column=0, sticky='w', pady=2)
         timing_widget_frame = Frame(controls_container, bg=T.BG)
@@ -3207,9 +3782,29 @@ class ControlInterface:
         Label(timing_widget_frame, text="seconds", fg='white', bg=T.BG).pack(side='left', padx=4)
         self._help_link(timing_widget_frame, "Running the show").pack(side='left', padx=(6, 0))
         CreateToolTip(self.transition_dropdown, "The show's transition for GO: None cuts, Fade crossfades, Smooth "
-                                                "Fade eases in and out, Dip to Black goes through black. A cue can "
-                                                "have its own (Cue Settings).")
+                                                "Fade eases in and out, Dip to Black goes through black, Wipe, "
+                                                "Push, Iris and Image Wipe move a shape across (Options\u2026). "
+                                                "A cue can have its own (Cue Settings).")
         self._on_transition_select()
+        Label(controls_container, text="Tempo:", fg='white', bg=T.BG).grid(row=2, column=0, sticky='w', pady=2)
+        tempo_row = Frame(controls_container, bg=T.BG)
+        tempo_row.grid(row=2, column=1, columnspan=2, sticky='ew', padx=5)
+        self.tempo_bpm_var = tk.StringVar(value=f"{self.tempo.bpm:.1f}")
+        self.tempo_entry = ttk.Entry(tempo_row, textvariable=self.tempo_bpm_var, width=6)
+        self.tempo_entry.pack(side='left')
+        self.tempo_entry.bind('<Return>', lambda e: (self._set_tempo(self.tempo_bpm_var.get()), self.root.focus_set()))
+        self.tempo_entry.bind('<FocusOut>', lambda e: self._set_tempo(self.tempo_bpm_var.get()))
+        CreateToolTip(self.tempo_entry, "The show's tempo in beats a minute (20-300): type one and press Enter.")
+        tap_btn = ttk.Button(tempo_row, text="Tap", width=4, command=self._tap_tempo)
+        tap_btn.pack(side='left', padx=(4, 0))
+        self.tempo_beats = tk.Canvas(tempo_row, width=60, height=18, bg=T.BG, highlightthickness=0)
+        self.tempo_beats.pack(side='left', padx=(6, 0))
+        self.tempo_src_label = Label(tempo_row, text="", fg=T.MUTED, bg=T.BG, font=T.font(8))
+        self.tempo_src_label.pack(side='left', padx=(4, 0))
+        CreateToolTip(tap_btn, "Tap Tempo (Ctrl+Shift+M): tap on each beat. The tempo moves clips launched on the "
+                               "beat and effects that follow the beat. Preferences \u203a Tempo takes it from MIDI "
+                               "clock or Ableton Link instead.")
+        self._update_tempo_ui(force=True)
         
         ttk.Separator(self.preview_frame, orient='horizontal').pack(fill='x', padx=5, pady=10)
 
@@ -3365,7 +3960,74 @@ class ControlInterface:
             self.timing_entry.config(state='disabled')
         else:
             self.timing_entry.config(state='normal')
+        btn = getattr(self, 'transition_options_btn', None)
+        if btn is not None:
+            btn.config(state='normal' if self.transition_var.get() in transitions.KINDS else 'disabled')
         self._set_dirty_flag()
+
+    def _open_transition_options(self):
+        """The show default's side, soft edge and picture (Wipe, Push, Iris, Image Wipe)."""
+        opts = self.transition_options
+        win = tk.Toplevel(self.root)
+        win.title("Transition options")
+        win.configure(bg=T.SURFACE, padx=12, pady=10)
+        win.transient(self.root)
+        form = self._transition_style_form(win, opts, 0)
+        btns = Frame(win, bg=T.SURFACE)
+        btns.grid(row=10, column=0, columnspan=3, sticky='e', pady=(8, 0))
+
+        def ok():
+            self.transition_options = form['values']()
+            self._set_dirty_flag()
+            win.destroy()
+        Button(btns, text="Cancel", command=win.destroy).pack(side='right')
+        Button(btns, text="OK", width=8, command=ok).pack(side='right', padx=6)
+        win.bind('<Escape>', lambda e: win.destroy())
+        win._vd = {'form': form, 'ok': ok}
+        return win
+
+    def _transition_style_form(self, win, opts, row):
+        """From, Soft edge and Image fields at `row` of a grid; ['values']() reads them."""
+        def lab(text, r):
+            Label(win, text=text, bg=T.SURFACE, fg='white').grid(row=r, column=0, sticky='w', padx=(0, 8), pady=2)
+        labels = transitions.SIDE_LABELS
+        side_var = tk.StringVar(value=labels.get(opts.get('from', 'left'), 'Left'))
+        lab("Comes from", row)
+        ttk.Combobox(win, textvariable=side_var, values=[labels[s] for s in transitions.SIDES], state='readonly',
+                     width=10).grid(row=row, column=1, sticky='w')
+        Label(win, text="Wipe and Push", bg=T.SURFACE, fg='#aaa').grid(row=row, column=2, sticky='w', padx=4)
+        soft_var = tk.StringVar(value=f"{float(opts.get('soft', transitions.DEFAULT_SOFT)) * 100:g}")
+        lab("Soft edge (%)", row + 1)
+        tk.Entry(win, textvariable=soft_var, width=6).grid(row=row + 1, column=1, sticky='w')
+        Label(win, text="0\u201350; not Push", bg=T.SURFACE, fg='#aaa').grid(row=row + 1, column=2, sticky='w',
+                                                                          padx=4)
+        img_var = tk.StringVar(value=opts.get('image') or '')
+        lab("Image", row + 2)
+        img_row = Frame(win, bg=T.SURFACE)
+        img_row.grid(row=row + 2, column=1, columnspan=2, sticky='w')
+        tk.Entry(img_row, textvariable=img_var, width=26).pack(side='left')
+
+        def choose():
+            p = filedialog.askopenfilename(parent=win, title="Picture for Image Wipe",
+                                           filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff"),
+                                                      ("All files", "*.*")])
+            if p:
+                img_var.set(p)
+        Button(img_row, text="\u2026", command=choose).pack(side='left', padx=(4, 0))
+        Label(win, text="Image Wipe: dark parts of the picture change first", bg=T.SURFACE, fg='#aaa').grid(
+            row=row + 3, column=1, columnspan=2, sticky='w')
+        inv = {v: k for k, v in labels.items()}
+
+        def values():
+            try:
+                soft = min(50.0, max(0.0, float(soft_var.get().replace(',', '.')))) / 100.0
+            except ValueError:
+                soft = transitions.DEFAULT_SOFT
+            out = {'from': inv.get(side_var.get(), 'left'), 'soft': soft}
+            if img_var.get().strip():
+                out['image'] = img_var.get().strip()
+            return out
+        return {'values': values, 'side': side_var, 'soft': soft_var, 'image': img_var}
 
     def _start_media_drag(self, path, widget):
         self.drag_motion_detected = False # MODIFICATION: Reset flag on new drag attempt.
@@ -3395,7 +4057,10 @@ class ControlInterface:
         self.root.bind('<ButtonRelease-1>', self._on_media_drop)
 
     def _start_cell_drag(self, row, col):
-        if not self.grid_cells.get((row, col)): return
+        if not self.grid_cells.get((row, col)):
+            if self.clip_mode:
+                self._stop_row(row)            # an empty cell stops its layer (clip launch mode)
+            return
         self.drag_motion_detected = False # MODIFICATION: Reset flag on new drag attempt.
         self.drag_type = 'cell'
         self.drag_data = {'row': row, 'col': col}
@@ -3428,7 +4093,8 @@ class ControlInterface:
         if dest_cell_frame and self.drag_motion_detected:
             r, c = self._cell_frames[dest_cell_frame]
             self.grid_cells[(r, c)] = self.drag_data
-            self.cell_positions[(r, c)] = {'x': 0.5, 'y': 0.5, 'scale_x': 1.0, 'scale_y': 1.0, 'rotation': 0, 'loop': True}
+            fit = self._fit_scale(self.drag_data, self._layer_display(r))
+            self.cell_positions[(r, c)] = {'x': 0.5, 'y': 0.5, 'scale_x': fit, 'scale_y': fit, 'rotation': 0, 'loop': True}
             self._update_cell_preview(r, c)
             
             # ADD THIS - Invalidate static cache for this column
@@ -3441,8 +4107,22 @@ class ControlInterface:
             self._set_dirty_flag()
         self._cleanup_drag()
 
-    @_locked_out
     def _on_cell_drop(self, event):
+        """A cell dragged onto another (move or copy), or clicked: in clip launch mode a click
+        launches it (also while editing is locked)."""
+        if not self.drag_motion_detected or getattr(self, 'edit_locked', False):
+            data = self.drag_data
+            moved = self.drag_motion_detected
+            self._cleanup_drag()
+            if not moved and self.clip_mode and data:
+                self._launch_cell(data['row'], data['col'])
+            elif moved:
+                self._locked_notice('move a cell')
+            return None
+        return self._move_cell_drop(event)
+
+    @_locked_out
+    def _move_cell_drop(self, event):
         dest_cell_frame = self._get_cell_under(event.x_root, event.y_root)
         if dest_cell_frame and self.drag_motion_detected:  # MODIFICATION: Check flag before executing drop.
             dest_r, dest_c = self._cell_frames[dest_cell_frame]
@@ -3715,8 +4395,25 @@ class ControlInterface:
             return 'linear'
         return curve
 
+    def _transition_style(self, to_col, transition_type):
+        """The shape of a Wipe, Push, Iris or Image Wipe going to `to_col` (its cue's own
+        options, else the show's), or None for a fade or a cut."""
+        if transition_type not in transitions.KINDS:
+            return None
+        cs = self.cue_settings.get(str(to_col), {}) if to_col is not None else {}
+        opts = dict(getattr(self, 'transition_options', None) or {})
+        if cs.get('transition') == transition_type:            # the cue's own transition: its own options
+            for key, name in (('transition_from', 'from'), ('transition_soft', 'soft'),
+                              ('transition_image', 'image')):
+                if key in cs:
+                    opts[name] = cs[key]
+        return transitions.clean_style(transition_type, opts)
+
     def _initiate_transition(self, from_col, to_col):
         """GO from `from_col` to `to_col` with that cue's transition (or the show default)."""
+        if self.clip_mode:
+            self._launch_scene(to_col)               # clip launch mode: scenes are launched, not faded
+            return
         transition_type, duration = self._transition_for(to_col)
         if transition_type == self.NONE or duration <= 0:
             self._select_column_immediate_cut(to_col)
@@ -3728,6 +4425,7 @@ class ControlInterface:
                                        else self._get_layers_for_col(from_col))
         self.transition_to_layers = self._get_layers_for_col(to_col, activation=to_act)
         self._transition_activation = (to_col, to_act)
+        self._cue_started(to_col)
 
         self.transition_active = True
         self.transition_duration = duration
@@ -3754,6 +4452,7 @@ class ControlInterface:
                 to_col,
                 routing,
                 curve=self._curve_for(transition_type, self.transition_from_layers, self.transition_to_layers),
+                style=self._transition_style(to_col, transition_type),
             )
 
     def _finalize_transition_from_thread(self, target_col):
@@ -4148,9 +4847,92 @@ class ControlInterface:
         self._midi = midi_remote.MidiRemote(lambda cmd, arg: q.put((cmd, arg, ('MIDI', 0))), self.midi_port,
                                             self.midi_mapping, self.midi_program_change,
                                             timecode=self.midi_timecode, faders=self.midi_faders,
-                                            msc=self.midi_msc, msc_device=self.midi_msc_device)
+                                            msc=self.midi_msc, msc_device=self.midi_msc_device,
+                                            tempo=self.tempo if self.tempo_source == 'midi' else None,
+                                            grid=self.midi_grid if self.midi_grid['enabled'] else None)
         self._tc_prev_s = None                # a new connection: the first time is a start, not a crossing
         self._midi.start()   # on failure .error is set; the Health window reports it
+
+    def _restart_tempo(self):
+        """The tempo's source (Preferences › Tempo): Carabiner's connection for Ableton Link,
+        MIDI clock through the MIDI input (restarted to read it)."""
+        if self._carabiner is not None:
+            self._carabiner.stop()
+            self._carabiner = None
+        self.tempo.source = self.tempo_source
+        self.tempo.peers = None
+        if self.tempo_source == 'link':
+            self._carabiner = tempo_mod.CarabinerClient(self.tempo, self.carabiner_port)
+            self._carabiner.start()
+        if getattr(self, 'midi_enabled', False):
+            self._restart_midi()
+
+    def _set_launch_quantize(self, q):
+        if q in tempo_mod.QUANTA and q != self.launch_quantize:
+            self.launch_quantize = q
+            self._set_dirty_flag()
+            var = getattr(self, 'launch_var', None)
+            if var is not None:
+                var.set(q)
+            self._update_tempo_ui(force=True)
+
+    def _tap_tempo(self):
+        """Show › Tap Tempo (Ctrl+Shift+M, OSC /visualdeck/tap): a beat now."""
+        if self.tempo_source != 'tap':
+            log.info(f"Tap Tempo: the tempo comes from {tempo_mod.SOURCE_LABELS[self.tempo_source]}")
+            return None
+        bpm = self.tempo.tap()
+        self._set_dirty_flag()
+        self._update_tempo_ui(force=True)
+        return bpm
+
+    def _set_tempo(self, bpm):
+        if self.tempo_source != 'tap':
+            log.info(f"Tempo {bpm}: the tempo comes from {tempo_mod.SOURCE_LABELS[self.tempo_source]}")
+            return False
+        if self.tempo.set_bpm(bpm):
+            self._set_dirty_flag()
+            self._update_tempo_ui(force=True)
+            return True
+        return False
+
+    def _tempo_text(self):
+        t = self.tempo
+        if self.tempo_source == 'link':
+            src = (f"Link, {t.peers} peer{'s' if t.peers != 1 else ''}" if t.peers is not None
+                   else "Link: Carabiner not found")
+        elif self.tempo_source == 'midi':
+            fresh = t.last_update is not None and t.clock() - t.last_update < 2.0
+            src = "MIDI clock" + ("" if fresh else ": no clock") + ("" if t.running else ", stopped")
+        else:
+            src = "Tap"
+        if self.clip_mode and self.launch_quantize != 'now':
+            src += f" \u00b7 {self.launch_quantize}"        # launches wait for the next beat or bar
+        return src
+
+    def _update_tempo_ui(self, force=False):
+        """The tempo row under the transition (about 15 times a second): the tempo, where it
+        comes from, and the beat's four dots."""
+        bpm_var = getattr(self, 'tempo_bpm_var', None)
+        if bpm_var is None:
+            return
+        focused = False
+        try:
+            focused = self.root.focus_get() is self.tempo_entry
+        except Exception:  # noqa: BLE001
+            pass
+        if not focused or force:
+            bpm_var.set(f"{self.tempo.bpm:.1f}")
+        self.tempo_src_label.config(text=self._tempo_text())
+        c = self.tempo_beats
+        b = self.tempo.beat()
+        n = int(b // 1) % 4 if self.tempo.running else -1
+        if getattr(self, '_tempo_dot', None) != (n, self.tempo.running) or force:
+            self._tempo_dot = (n, self.tempo.running)
+            c.delete('all')
+            for i in range(4):
+                fill = (T.GO if i == 0 else T.ACCENT) if i == n else T.BORDER
+                c.create_oval(4 + i * 14, 4, 14 + i * 14, 14, fill=fill, outline='')
 
     def _restart_audio(self):
         """Open (or close) the audio output for video sound (Preferences > Audio)."""
@@ -4239,6 +5021,114 @@ class ControlInterface:
             self._midi.stop()
             self._midi = None
 
+    # -- a pad controller as the grid (midi_grid.py) ------------------------------------------
+    def _restart_midi_grid(self):
+        """Window › MIDI Grid…: the controller's lights (its pads come in on the MIDI input)."""
+        self._restart_midi_grid_lights()
+        if getattr(self, 'midi_enabled', False):
+            self._restart_midi()                 # the input reads the pads with the new layout
+
+    def _restart_midi_grid_lights(self):
+        if self._midi_lights is not None:
+            self._midi_lights.stop()
+            self._midi_lights = None
+        if self.midi_grid['enabled'] and self.midi_grid['out_port']:
+            self._midi_lights = midi_grid.Lights(self.midi_grid)
+            self._midi_lights.start()            # on failure .error is set; MIDI Grid and Health show it
+
+    def _grid_states(self):
+        """{(row, col): 'has' | 'playing' | 'queued' | 'stopping'} for the controller's lights."""
+        out = {}
+        prog = self._program
+        live_col = prog['col'] if prog is not None else None
+        now = self.tempo.clock()
+        for (r, c), p in self.grid_cells.items():
+            if not p:
+                continue
+            st = self._clip_cell_state(r, c, now) if self.clip_mode else (
+                'playing' if c == live_col and not getattr(self, 'transition_active', False) else None)
+            out[(r, c)] = st or 'has'
+        if self.clip_mode:                       # a layer stopping shows on its cell, media or not
+            for r, e in self._clips.items():
+                if e.get('col') is None and e.get('prev') is not None and now < e['at']:
+                    out[(r, e['prev'])] = 'stopping'
+        return out
+
+    # -- for plugins (plugin_ui.PluginApp) ---------------------------------------------------
+    def _plugin_set_cue_timecode(self, col, text):
+        """A cue's Timecode (Cue Settings) from a plugin, e.g. a timeline; None or '' clears it."""
+        if not 0 <= col < self.COLS:
+            return False
+        tc = timecode.clean(text) if text else None
+        if text and tc is None:
+            log.warning(f"Plugin: cue {col + 1} timecode {text!r} is not HH:MM:SS:FF; ignored")
+            return False
+        cs = dict(self.cue_settings.get(str(col)) or {})
+        if cs.get('timecode') == tc:
+            return True
+        if tc is None:
+            cs.pop('timecode', None)
+        else:
+            cs['timecode'] = tc
+        if cs:
+            self.cue_settings[str(col)] = cs
+        else:
+            self.cue_settings.pop(str(col), None)
+        self._set_dirty_flag()
+        try:
+            self._highlight_live_column()
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def _plugin_set_show_data(self, plugin_id, data):
+        """A plugin's own data, saved with the show (plugin_data[plugin_id]); must be JSON."""
+        try:
+            data = json.loads(json.dumps(data))
+        except (TypeError, ValueError) as e:
+            log.warning(f"Plugin {plugin_id}: its show data is not JSON ({e}); not kept")
+            return False
+        if self.plugin_data.get(plugin_id) == data:
+            return True
+        if data in (None, {}, []):
+            self.plugin_data.pop(plugin_id, None)
+        else:
+            self.plugin_data[plugin_id] = data
+        self._set_dirty_flag()
+        return True
+
+    def _midi_grid_status(self):
+        if not (self.midi_grid['enabled'] and self.midi_grid['out_port']):
+            return {'enabled': False}
+        lights = self._midi_lights
+        if lights is None:
+            return {'enabled': True, 'listening': False, 'error': 'not started'}
+        st = {'enabled': True, 'listening': lights.open, 'port': lights.opened_port, 'sent': lights.sent}
+        if lights.error:
+            st['error'] = lights.error
+        return st
+
+    def _update_midi_lights(self):
+        lights = self._midi_lights
+        if lights is not None and lights.open:
+            lights.show(self._grid_states())
+
+    def _midi_grid_press(self, cell):
+        """A pad: in clip launch mode its cell is launched, otherwise its cue is gone to."""
+        try:
+            row, col = cell
+        except (TypeError, ValueError):
+            return
+        if not (0 <= row < self.ROWS and 0 <= col < self.COLS):
+            return
+        if self.clip_mode:
+            if self.grid_cells.get((row, col)):
+                self._launch_cell(row, col)
+            else:
+                self._stop_row(row)
+        else:
+            self._go_to_cue(col)
+
     # -- SMPTE LTC from an audio input -----------------------------------------------------
     def _restart_ltc(self):
         self._stop_ltc()
@@ -4252,6 +5142,31 @@ class ControlInterface:
         if self._ltc is not None:
             self._ltc.stop()
             self._ltc = None
+
+    def _restart_sound(self):
+        """The audio input effects follow (Preferences › Tempo › Sound for effects)."""
+        self._stop_sound()
+        if self.sound_device:
+            self._sound = sound_input.SoundInput(self.sound_device)
+            self._sound.start()               # on failure .error is set; Health and Preshow report it
+        rt = getattr(self, 'render_thread', None)
+        if rt is not None:
+            rt.sound = self._sound
+
+    def _stop_sound(self):
+        rt = getattr(self, 'render_thread', None)
+        if rt is not None:
+            rt.sound = None
+        if self._sound is not None:
+            self._sound.stop()
+            self._sound = None
+
+    def _sound_status(self):
+        if not self.sound_device:
+            return {'enabled': False}
+        if self._sound is None:
+            return {'enabled': True, 'listening': False, 'error': 'not started'}
+        return dict(self._sound.status(), enabled=True)
 
     def _ltc_status(self):
         if not self.ltc_enabled:
@@ -4757,7 +5672,10 @@ class ControlInterface:
 
     def _live_size(self, path):
         """(width, height) of a live source: as last seen (Test, or the running
-        player), else 1920x1080 until it has been seen."""
+        player), else 1920x1080 until it has been seen. A generator's is in its URL."""
+        gen = generators.parse(path)
+        if gen is not None:
+            return gen[2]
         sizes = self.__dict__.setdefault('live_sizes', {})
         info = (getattr(self.re, 'active_players', None) or {}).get(path) if self.re else None
         seen = getattr(info.get('player'), 'size', None) if info else None
@@ -4767,8 +5685,14 @@ class ControlInterface:
 
     def _live_card(self, path, size=None):
         """A stand-in picture for a live source (thumbnails, editor): its
-        size, a LIVE badge and its name."""
+        size, a LIVE badge and its name. A generator's is its own first picture."""
         from PIL import ImageFont
+        if generators.is_generator(path):
+            try:
+                img = Image.fromarray(generators.frame(path)).convert('RGBA')
+                return img.resize(tuple(int(v) for v in size)) if size and tuple(size) != img.size else img
+            except Exception as e:  # noqa: BLE001 - a card with its name instead
+                log.warning(f"Generator {path}: cannot draw it ({e})")
         w, h = size or self._live_size(path)
         img = Image.new('RGBA', (int(w), int(h)), (28, 30, 36, 255))
         d = ImageDraw.Draw(img)
@@ -4785,6 +5709,11 @@ class ControlInterface:
         d.text((int(w) // 2, y0 + bh + fs // 2), live_source.label(path)[:48], fill=(220, 220, 220, 255),
                font=small, anchor='ma')
         return img
+
+    @_locked_out
+    def _open_generator_dialog(self, path=None):
+        """Insert › Add Generator… (generator_ui.py); with `path`: Edit Generator…."""
+        return generator_ui.open_generator_dialog(self, path)
 
     @_locked_out
     def _open_live_source_dialog(self, path=None):
@@ -4804,6 +5733,9 @@ class ControlInterface:
                     'v4l2': ("v4l2:///dev/video0", "camera on Linux"),
                     'avfoundation': ("avfoundation://0", "camera on macOS")}
         examples += [dev_line[k] for k, ok in devices.items() if ok]
+        mgr = self.plugin_manager
+        examples += [(f"{scheme}://\u2026", f"{src['label']} (plugin)") for scheme, src in
+                     (mgr.sources.items() if mgr is not None else [])]
         tk.Label(body, text="Address", bg=T.SURFACE, fg=T.TEXT).pack(anchor='w')
         url_var = tk.StringVar(value=path or "udp://0.0.0.0:5000")
         entry = tk.Entry(body, textvariable=url_var, width=56)
@@ -4864,8 +5796,17 @@ class ControlInterface:
                 return
             st['finding'] = True
             result.config(fg=T.MUTED, text="Looking for capture devices…")
-            threading.Thread(target=lambda: dev_results.put(live_source.find_devices()), daemon=True,
-                             name="FindDevices").start()
+
+            def look():
+                r = live_source.find_devices()
+                if self.plugin_manager is not None:            # NDI and other plugins' sources
+                    found_p = self.plugin_manager.discover_sources()
+                    if found_p:
+                        r = dict(r, devices=list(r.get('devices') or []) + [(u, f"{n} ({lbl})")
+                                                                            for u, n, lbl in found_p],
+                                 note=None if not r.get('devices') else r.get('note'))
+                dev_results.put(r)
+            threading.Thread(target=look, daemon=True, name="FindDevices").start()
             win.after(100, poll_devices)
 
         def poll():
@@ -4944,12 +5885,20 @@ class ControlInterface:
     def _current_output_preset(self):
         return output_presets.capture(self.screen_var.get(), self.layer_screens, self.output_warps,
                                       self.output_blends, self.re.monitors if self.re else [],
-                                      meshes=self.output_meshes, span=self.output_span)
+                                      meshes=self.output_meshes, span=self.output_span, masks=self.output_masks,
+                                      extra_screens=self.layer_extra_screens,
+                                      surfaces=getattr(self, 'output_surfaces', None))
 
     def _apply_output_preset(self, preset):
         """Copy a preset's output settings into the show and the output (the
         caller has asked the operator). Returns the output it ended on."""
         self.layer_screens = {k: v for k, v in preset['layer_screens'].items()}
+        self.layer_extra_screens = {k: list(v) for k, v in preset.get('extra_screens', {}).items()}
+        if self.output_masks != preset.get('masks', {}):
+            self.output_masks = {k: dict(m) for k, m in preset.get('masks', {}).items()}
+            self.render_command_queue.put({'action': 'set_masks', 'masks': dict(self.output_masks)})
+        if hasattr(self, '_set_output_surfaces_all'):
+            self._set_output_surfaces_all(preset.get('surfaces', {}))
         if self.output_warps != preset['warps']:
             self.output_warps = {k: [list(p) for p in c] for k, c in preset['warps'].items()}
             self.render_command_queue.put({'action': 'set_warps', 'warps': dict(self.output_warps)})
@@ -4967,6 +5916,7 @@ class ControlInterface:
         else:
             self.screen_var.set(preset['mode'])   # trace: _on_output_change (checks the display exists)
         self._set_dirty_flag()
+        self.set_preview_dirty()
         log.info(f"Output preset applied: {output_presets.summary(preset)} (output now {self.screen_var.get()})")
         return self.screen_var.get()
 
@@ -5184,6 +6134,7 @@ class ControlInterface:
         if changed:
             self._set_dirty_flag()
             self.render_command_queue.put({'action': 'set_warps', 'warps': dict(self.output_warps)})
+            self.set_preview_dirty()
         return True
 
     def _apply_span(self, sp, blend=True):
@@ -5203,6 +6154,7 @@ class ControlInterface:
         else:
             self.screen_var.set(self.SPAN)          # trace: _on_output_change
         self._set_dirty_flag()
+        self.set_preview_dirty()
         return True
 
     def _remove_span(self):
@@ -5273,6 +6225,7 @@ class ControlInterface:
             tk.Label(sl, text=lbl, bg=T.SURFACE, fg=T.MUTED).grid(row=0, column=1 + 2 * k, sticky='e', padx=(8, 2))
             ttk.Entry(sl, textvariable=var, width=7).grid(row=0, column=2 + 2 * k, sticky='w')
         part_vars = {}
+        rot_vars = {}
         for r, i in enumerate(order, start=1):
             vals = (cur.get('slices') or {}).get(str(i)) or ("", "", "", "")
             part_vars[i] = [tk.StringVar(value=str(v)) for v in vals]
@@ -5282,6 +6235,10 @@ class ControlInterface:
                                                                      padx=(8, 2), pady=(4, 0))
                 ttk.Entry(sl, textvariable=part_vars[i][k], width=7).grid(row=r, column=2 + 2 * k, sticky='w',
                                                                           pady=(4, 0))
+            rot_vars[i] = tk.StringVar(value=f"{float((cur.get('rotations') or {}).get(str(i), 0)):g}")
+            tk.Label(sl, text="turned \u00b0", bg=T.SURFACE, fg=T.MUTED).grid(row=r, column=9, sticky='e',
+                                                                              padx=(8, 2), pady=(4, 0))
+            ttk.Entry(sl, textvariable=rot_vars[i], width=5).grid(row=r, column=10, sticky='w', pady=(4, 0))
         info = tk.Label(body, bg=T.SURFACE, fg=T.MUTED, justify='left', anchor='w', font=T.mono(9))
         info.pack(fill='x', pady=(10, 0))
 
@@ -5324,7 +6281,12 @@ class ControlInterface:
                 parts = {str(i): [int(v.get()) for v in part_vars[i]] for i in disp}
             except ValueError:
                 return None, "Sizes and positions are whole numbers of pixels."
-            sp = span_mod.clean({'displays': disp, 'overlap': 0, 'canvas': canvas, 'slices': parts}, len(mons))
+            try:
+                rots = {str(i): float(rot_vars[i].get().replace(',', '.') or 0) for i in disp}
+            except ValueError:
+                return None, "Turned: degrees, such as 90 or -12.5."
+            sp = span_mod.clean({'displays': disp, 'overlap': 0, 'canvas': canvas, 'slices': parts,
+                                 'rotations': rots}, len(mons))
             if sp is None:
                 return None, (f"Each part must lie inside the picture (16 to {span_mod.MAX_CANVAS} px a side), "
                               "at least 1 px.")
@@ -5353,7 +6315,7 @@ class ControlInterface:
             sp, err = chosen()
             info.config(fg=T.WARN if err else T.MUTED, text=err or "\n".join(span_mod.describe(mons, sp)))
 
-        for v in list(use.values()) + [ov_var, ovy_var, cols_var] + canvas_vars + \
+        for v in list(use.values()) + [ov_var, ovy_var, cols_var] + canvas_vars + list(rot_vars.values()) + \
                 [v for vs in part_vars.values() for v in vs]:
             v.trace_add('write', refresh)
         slices_var.trace_add('write', lambda *_: (show_slices(), refresh()))
@@ -5382,7 +6344,7 @@ class ControlInterface:
         refresh()
         win._vd = {'use': use, 'ov_var': ov_var, 'blend_var': blend_var, 'apply': apply, 'remove': remove,
                    'info': info, 'cols_var': cols_var, 'ovy_var': ovy_var, 'slices_var': slices_var,
-                   'canvas_vars': canvas_vars, 'part_vars': part_vars}   # for tests
+                   'canvas_vars': canvas_vars, 'part_vars': part_vars, 'rot_vars': rot_vars}   # for tests
         return win
 
     def _open_output_effects(self, display=None):
@@ -5433,7 +6395,9 @@ class ControlInterface:
             st['display'] = idx
             st['controls'] = EffectStack(holder, self.output_effects.get(str(idx)),
                                          lambda v, i=idx: self._set_output_effect(i, v), self.re,
-                                         bg=T.SURFACE, wraplength=340, preview_hint=False)
+                                         bg=T.SURFACE, wraplength=340, preview_hint=False,
+                                         confirm_apply=f"Its effects take the place of Display {idx}'s "
+                                                       "at once, on the output.")
             st['controls'].frame.pack(fill='x')
 
         disp_box.bind('<<ComboboxSelected>>', lambda e: show(int(disp_var.get().split()[-1])))
@@ -5458,6 +6422,7 @@ class ControlInterface:
             self.output_effects[key] = new
         self._set_dirty_flag()
         self.render_command_queue.put({'action': 'set_output_effects', 'effects': dict(self.output_effects)})
+        self.set_preview_dirty()             # a still cue is not previewed again by itself
 
     def _open_corner_pin(self, display=None):
         """Drag the four corners of a display's picture (keystone / corner pin).
@@ -5527,12 +6492,139 @@ class ControlInterface:
                     textvariable=rows_var).grid(row=1, column=4, sticky='w')
         tk.Label(mesh_box, text="points; changing them keeps the shape", bg=T.SURFACE, fg=T.MUTED).grid(
             row=1, column=5, sticky='w', padx=(10, 0))
+        bezier_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(mesh_box, text="Bézier handles (the chosen point's curve)", variable=bezier_on).grid(
+            row=2, column=0, columnspan=4, sticky='w')
+        smooth_btn = ttk.Button(mesh_box, text="Smooth Point")
+        smooth_btn.grid(row=2, column=4, columnspan=2, sticky='w', padx=(10, 0))
+        # Surfaces: parts of the picture, each with its own corner pin and mesh (output_surfaces.py).
+        surf_box = tk.Frame(body, bg=T.SURFACE)
+        surf_box.pack(fill='x', pady=(10, 0))
+        tk.Label(surf_box, text="Surfaces", bg=T.SURFACE, fg=T.TEXT, font=T.font(10, 'bold')).grid(
+            row=0, column=0, columnspan=8, sticky='w')
+        tk.Label(surf_box, text="Edit", bg=T.SURFACE, fg=T.TEXT).grid(row=1, column=0, sticky='w')
+        surf_var = tk.StringVar(value="Whole display")
+        surf_box_cb = ttk.Combobox(surf_box, textvariable=surf_var, state='readonly', width=16)
+        surf_box_cb.grid(row=1, column=1, columnspan=3, sticky='w', padx=(4, 0))
+        add_surf_btn = ttk.Button(surf_box, text="Add Surface")
+        add_surf_btn.grid(row=1, column=4, columnspan=2, sticky='w', padx=(8, 0))
+        del_surf_btn = ttk.Button(surf_box, text="Delete")
+        del_surf_btn.grid(row=1, column=6, sticky='w', padx=(4, 0))
+        surf_fields = tk.Frame(surf_box, bg=T.SURFACE)
+        surf_fields.grid(row=2, column=0, columnspan=8, sticky='w', pady=(4, 0))
+        tk.Label(surf_fields, text="Name", bg=T.SURFACE, fg=T.MUTED).grid(row=0, column=0, sticky='w')
+        sname_var = tk.StringVar()
+        ttk.Entry(surf_fields, textvariable=sname_var, width=14).grid(row=0, column=1, columnspan=3, sticky='w')
+        tk.Label(surf_fields, text="turned \u00b0", bg=T.SURFACE, fg=T.MUTED).grid(row=0, column=4, sticky='e',
+                                                                                    padx=(8, 2))
+        srot_var = tk.StringVar(value="0")
+        ttk.Entry(surf_fields, textvariable=srot_var, width=6).grid(row=0, column=5, sticky='w')
+        src_vars = []
+        for k, lbl in enumerate(("left", "top", "right", "bottom")):
+            tk.Label(surf_fields, text=lbl, bg=T.SURFACE, fg=T.MUTED).grid(row=1, column=2 * k, sticky='e',
+                                                                          padx=(0 if k == 0 else 8, 2), pady=(2, 0))
+            v = tk.StringVar()
+            ttk.Entry(surf_fields, textvariable=v, width=6).grid(row=1, column=2 * k + 1, sticky='w', pady=(2, 0))
+            src_vars.append(v)
+        tk.Label(surf_fields, text="px of the picture", bg=T.SURFACE, fg=T.MUTED).grid(row=1, column=8, sticky='w',
+                                                                                    padx=(6, 0), pady=(2, 0))
+        surf_note = tk.Label(surf_box, bg=T.SURFACE, fg=T.MUTED, justify='left', anchor='w', wraplength=CW + 2 * M)
+        surf_note.grid(row=3, column=0, columnspan=8, sticky='w')
+
+        # Mask picture: white shows, black is hidden, in the projector's own coordinates.
+        mask_box = tk.Frame(body, bg=T.SURFACE)
+        mask_box.pack(fill='x', pady=(10, 0))
+        tk.Label(mask_box, text="Mask picture", bg=T.SURFACE, fg=T.TEXT, font=T.font(10, 'bold')).grid(
+            row=0, column=0, columnspan=4, sticky='w')
+        mask_lbl = tk.Label(mask_box, bg=T.SURFACE, fg=T.TEXT, anchor='w', width=34)
+        mask_lbl.grid(row=1, column=0, sticky='w')
+        mask_inv = tk.BooleanVar(value=False)
+
+        def mask_set(path=None, clear=False):
+            cur = self.output_masks.get(str(st['display'])) or {}
+            if clear:
+                self._set_output_mask(st['display'], None)
+            else:
+                image = path or cur.get('image')
+                if image:
+                    self._set_output_mask(st['display'], {'image': image, 'invert': mask_inv.get()})
+            show_mask()
+            draw()
+
+        def mask_choose():
+            p = filedialog.askopenfilename(parent=win, title="Mask picture (white shows, black is hidden)",
+                                           filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff"),
+                                                      ("All files", "*.*")])
+            if p:
+                mask_set(p)
+
+        def show_mask():
+            m = self.output_masks.get(str(st['display']))
+            st['loading'] = True
+            mask_inv.set(bool(m and m.get('invert')))
+            st['loading'] = False
+            if m is None:
+                mask_lbl.config(text="none", fg=T.MUTED)
+            else:
+                ok = output_mask.picture(m['image']) is not None
+                mask_lbl.config(text=os.path.basename(m['image']) + ("" if ok else "  (cannot be read)"),
+                                fg=T.TEXT if ok else T.WARN)
+        ttk.Button(mask_box, text="Choose\u2026", command=mask_choose).grid(row=1, column=1, padx=(6, 0))
+        ttk.Button(mask_box, text="None", command=lambda: mask_set(clear=True)).grid(row=1, column=2, padx=(6, 0))
+        ttk.Checkbutton(mask_box, text="Invert", variable=mask_inv,
+                        command=lambda: None if st.get('loading') else mask_set()).grid(row=1, column=3, padx=(6, 0))
         note = tk.Label(body, bg=T.SURFACE, fg=T.MUTED, justify='left', anchor='w', wraplength=CW + 2 * M,
                         text="Drag a corner, or click one and use the arrow keys (Shift: 10 px). "
                              "Window \u203a Test Pattern \u203a Grid helps line up a projector.")
         note.pack(fill='x', pady=(6, 0))
         st = {'display': display, 'corners': None, 'sel': 0, 'drag': False,
-              'mcols': 3, 'mrows': 3, 'mpts': mesh_warp.identity(3, 3), 'msel': 4}
+              'mcols': 3, 'mrows': 3, 'mpts': mesh_warp.identity(3, 3), 'msel': 4, 'mhandles': {}, 'hdrag': None}
+
+        st['surface'] = None                           # None: the whole display; k: its surface k
+
+        def surfaces():
+            return [dict(x) for x in (getattr(self, 'output_surfaces', {}) or {}).get(str(st['display']), [])]
+
+        def saved_pin():
+            if st['surface'] is None:
+                return self.output_warps.get(str(st['display']))
+            sl = surfaces()
+            return sl[st['surface']].get('corners') if st['surface'] < len(sl) else None
+
+        def saved_mesh():
+            if st['surface'] is None:
+                return self.output_meshes.get(str(st['display']))
+            sl = surfaces()
+            return sl[st['surface']].get('mesh') if st['surface'] < len(sl) else None
+
+        def set_pin(c):
+            if st['surface'] is None:
+                return self._set_output_warp(st['display'], c)
+            sl = surfaces()
+            c = output_warp.clean(c) if c is not None else None
+            if c is None or output_warp.is_identity(c):
+                sl[st['surface']].pop('corners', None)
+            else:
+                sl[st['surface']]['corners'] = [list(p) for p in c]
+            self._set_output_surfaces(st['display'], sl)
+            return None
+
+        def set_mesh(raw):
+            if st['surface'] is None:
+                return self._set_output_mesh(st['display'], raw)
+            parsed = mesh_warp.parse(raw) if raw is not None else None
+            if raw is not None and parsed is None:
+                return False
+            m = mesh_warp.clean(raw) if parsed is not None else None
+            if parsed is not None and m is None and not mesh_warp.is_identity(*parsed):
+                return False
+            sl = surfaces()
+            if m is None:
+                sl[st['surface']].pop('mesh', None)
+            else:
+                sl[st['surface']]['mesh'] = mesh_warp.as_dict(m)
+            self._set_output_surfaces(st['display'], sl)
+            return True
 
         def mon():
             return self.re.monitors[st['display']]
@@ -5554,15 +6646,21 @@ class ControlInterface:
             c = pin()
             return output_warp.apply(output_warp.inverse(c), x, y) if c is not None else (x, y)
 
-        def mesh_raw(pts=None):
-            return {'cols': st['mcols'], 'rows': st['mrows'], 'points': [list(p) for p in (pts or st['mpts'])]}
+        def mesh_raw(pts=None, handles=None):
+            out = {'cols': st['mcols'], 'rows': st['mrows'], 'points': [list(p) for p in (pts or st['mpts'])]}
+            h = st['mhandles'] if handles is None else handles
+            if h:
+                out['handles'] = {str(k): list(v) for k, v in h.items()}
+            return out
 
         def load_mesh():
-            m = mesh_warp.parse(self.output_meshes.get(str(st['display'])))
+            m = mesh_warp.parse(saved_mesh())
             if m is not None:
                 st['mcols'], st['mrows'], st['mpts'] = m[0], m[1], [list(p) for p in m[2]]
+                st['mhandles'] = {i: list(t) for i, t in (m[3] if len(m) > 3 else ())}
             else:
                 st['mpts'] = mesh_warp.identity(st['mcols'], st['mrows'])
+                st['mhandles'] = {}
             st['msel'] = min(st['msel'], len(st['mpts']) - 1)
             st['loading'] = True
             cols_var.set(str(st['mcols']))
@@ -5570,7 +6668,7 @@ class ControlInterface:
             st['loading'] = False
 
         def load():
-            c = self.output_warps.get(str(st['display']))
+            c = saved_pin()
             st['corners'] = [list(p) for p in (c or output_warp.IDENTITY)]
             load_mesh()
             m = mon()
@@ -5584,7 +6682,112 @@ class ControlInterface:
             blend_vars['gamma'].set(f"{float(b.get('gamma', edge_blend.DEFAULT_GAMMA)):g}")
             blend_vars['curve'].set(f"{float(b.get('curve', edge_blend.DEFAULT_CURVE)):g}")
             st['loading'] = False
+            show_mask()
+            fill_surfaces()
             draw()
+
+        def picture_size():
+            return self._layout_size(st['display'])
+
+        def fill_surfaces():
+            sl = surfaces()
+            names = ["Whole display"] + [x['name'] for x in sl]
+            surf_box_cb.config(values=names)
+            if st['surface'] is not None and st['surface'] >= len(sl):
+                st['surface'] = None
+            st['loading'] = True
+            surf_var.set(names[0] if st['surface'] is None else names[st['surface'] + 1])
+            if st['surface'] is None:
+                surf_fields.grid_remove()
+                del_surf_btn.state(['disabled'])
+            else:
+                surf_fields.grid()
+                del_surf_btn.state(['!disabled'])
+                x = sl[st['surface']]
+                pw, ph = picture_size()
+                sname_var.set(x['name'])
+                srot_var.set(f"{float(x.get('rotation', 0)):g}")
+                for v, f, n in zip(src_vars, x['source'], (pw, ph, pw, ph)):
+                    v.set(str(int(round(f * n))))
+            st['loading'] = False
+            surf_note.config(fg=T.MUTED, text=(
+                "With surfaces, each one is a part of the picture with its own corner pin and mesh, drawn in "
+                "order; the display's own pin and mesh are not used. Edge blend and mask cover the whole display."
+                if sl else "Add Surface to send parts of the picture to different places on this display "
+                           "(several set pieces from one projector)."))
+
+        def surface_fields_changed(*_):
+            if st.get('loading') or st['surface'] is None:
+                return
+            sl = surfaces()
+            x = sl[st['surface']]
+            pw, ph = picture_size()
+            try:
+                px = [float(v.get()) for v in src_vars]
+                rot = float(srot_var.get().replace(',', '.') or 0)
+            except ValueError:
+                return                                  # half-typed: wait for the rest
+            src = [px[0] / pw, px[1] / ph, px[2] / pw, px[3] / ph]
+            if not (0 <= src[0] < src[2] <= 1 and 0 <= src[1] < src[3] <= 1):
+                surf_note.config(fg=T.WARN, text=f"The part must lie inside the picture ({pw} \u00d7 {ph} px), "
+                                                 "left before right and top before bottom.")
+                return
+            x.update(name=sname_var.get().strip() or x['name'], source=src, rotation=rot)
+            self._set_output_surfaces(st['display'], sl)
+            names = ["Whole display"] + [y['name'] for y in surfaces()]
+            surf_box_cb.config(values=names)
+            st['loading'] = True
+            surf_var.set(names[st['surface'] + 1])
+            st['loading'] = False
+            surf_note.config(fg=T.MUTED, text="Changes are on the output now and are saved with the show.")
+            draw()
+
+        for v in src_vars + [sname_var, srot_var]:
+            v.trace_add('write', surface_fields_changed)
+
+        def choose_surface(*_):
+            if st.get('loading'):
+                return
+            names = list(surf_box_cb.cget('values'))
+            k = names.index(surf_var.get()) if surf_var.get() in names else 0
+            st['surface'] = None if k == 0 else k - 1
+            st['sel'] = 0
+            load()
+
+        def add_surface():
+            sl = surfaces()
+            if len(sl) >= output_surfaces.MAX_SURFACES:
+                surf_note.config(fg=T.WARN, text=f"At most {output_surfaces.MAX_SURFACES} surfaces on a display.")
+                return None
+            new = output_surfaces.default_surface(len(sl) + 1)
+            if not sl:                               # the first one takes the display's own pin and mesh
+                c = self.output_warps.get(str(st['display']))
+                m = self.output_meshes.get(str(st['display']))
+                if c:
+                    new['corners'] = [list(p) for p in c]
+                if m:
+                    new['mesh'] = dict(m)
+                self._set_output_warp(st['display'], None)
+                self._set_output_mesh(st['display'], None)
+            else:                                    # the others start in the middle, half size
+                new['corners'] = [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+            sl.append(new)
+            self._set_output_surfaces(st['display'], sl)
+            st['surface'] = len(sl) - 1
+            load()
+            return st['surface']
+
+        def delete_surface():
+            if st['surface'] is None:
+                return
+            sl = surfaces()
+            del sl[st['surface']]
+            self._set_output_surfaces(st['display'], sl)
+            st['surface'] = None if not sl else min(st['surface'], len(sl) - 1)
+            load()
+        surf_box_cb.bind('<<ComboboxSelected>>', choose_surface)
+        add_surf_btn.config(command=add_surface)
+        del_surf_btn.config(command=delete_surface)
 
         def blend_changed(*_):
             if st.get('loading'):
@@ -5619,6 +6822,13 @@ class ControlInterface:
                     if x1 > x0 and y1 > y0:
                         canvas.create_rectangle(M + x0 * CW, M + y0 * h, M + x1 * CW, M + y1 * h, outline='',
                                                 fill=T.WARN, stipple='gray25')
+            for k, x in enumerate(surfaces()):      # the other surfaces, faintly
+                if k == st['surface']:
+                    continue
+                q = x.get('corners') or output_warp.IDENTITY
+                xy = [to_canvas(px_, py_) for px_, py_ in q]
+                canvas.create_polygon(*[v for p_ in xy for v in p_], outline=T.MUTED, fill='', dash=(3, 3))
+                canvas.create_text(*xy[0], text=x['name'], anchor='nw', fill=T.MUTED, font=T.font(8))
             c = st['corners']
             mesh = mesh_warp.parse(mesh_raw())
             editing_mesh = mesh_on.get()
@@ -5645,6 +6855,17 @@ class ControlInterface:
                     r = 5
                     canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline='white', width=1,
                                        fill=T.WARN if i == st['msel'] else T.ACCENT, tags=(f"m{i}",))
+                if bezier_on.get():
+                    cx, cy = to_canvas(*to_out(*st['mpts'][st['msel']]))
+                    for name, (hx, hy) in handle_points().items():
+                        try:
+                            px_, py_ = to_canvas(*to_out(hx, hy))
+                        except Exception:  # noqa: BLE001 - a handle behind the pin's horizon
+                            continue
+                        canvas.create_line(cx, cy, px_, py_, fill=T.WARN)
+                        canvas.create_rectangle(px_ - 4, py_ - 4, px_ + 4, py_ + 4, outline='white',
+                                                fill=T.WARN if st['msel'] in st['mhandles'] else T.SURFACE,
+                                                tags=(f"h{name}",))
                 i = st['msel']
                 x, y = to_out(*st['mpts'][i])
                 readout.config(text=f"Mesh {st['mcols']} \u00d7 {st['mrows']} points\n"
@@ -5667,13 +6888,13 @@ class ControlInterface:
             if not output_warp.is_identity(tuple(map(tuple, c))) and output_warp.clean(c) is None:
                 note.config(fg=T.WARN, text="That shape would fold the picture; the corner stays where it was.")
                 return False
-            mesh = mesh_warp.clean(self.output_meshes.get(str(st['display'])))
+            mesh = mesh_warp.clean(saved_mesh())
             if mesh is not None and not mesh_warp.through_pin_ok(mesh, output_warp.clean(c)):
                 note.config(fg=T.WARN, text="That corner would fold the mesh; the corner stays where it was.")
                 return False
             note.config(fg=T.MUTED, text="Changes are on the output now and are saved with the show.")
             st['corners'] = c
-            self._set_output_warp(st['display'], c)
+            set_pin(c)
             draw()
             return True
 
@@ -5689,9 +6910,60 @@ class ControlInterface:
                 return False
             note.config(fg=T.MUTED, text="Changes are on the output now and are saved with the show.")
             st['mpts'] = pts
-            self._set_output_mesh(st['display'], raw)
+            set_mesh(raw)
             draw()
             return True
+
+        def current_tangents(i):
+            """[ux, uy, vx, vy] of point i: its handle's, else the smooth ones."""
+            if i in st['mhandles']:
+                return list(st['mhandles'][i])
+            tu, tv = mesh_warp.tangents(mesh_warp.parse(mesh_raw()))
+            r, c = divmod(i, st['mcols'])
+            return [float(tu[r, c, 0]), float(tu[r, c, 1]), float(tv[r, c, 0]), float(tv[r, c, 1])]
+
+        def handle_points():
+            """{'u+', 'u-', 'v+', 'v-': (x, y)} of the chosen point's handles, in mesh coordinates
+            (a third of the tangent each way: the cubic Bézier control points of its segments)."""
+            i = st['msel']
+            px_, py_ = st['mpts'][i]
+            ux, uy, vx, vy = current_tangents(i)
+            return {'u+': (px_ + ux / 3, py_ + uy / 3), 'u-': (px_ - ux / 3, py_ - uy / 3),
+                    'v+': (px_ + vx / 3, py_ + vy / 3), 'v-': (px_ - vx / 3, py_ - vy / 3)}
+
+        def commit_handle(name, x, y):
+            """Drag handle `name` of the chosen point to (x, y) in mesh coordinates; the opposite
+            handle mirrors it (a smooth curve through the point)."""
+            i = st['msel']
+            px_, py_ = st['mpts'][i]
+            t = current_tangents(i)
+            d = (3 * (x - px_), 3 * (y - py_)) if name.endswith('+') else (3 * (px_ - x), 3 * (py_ - y))
+            if name.startswith('u'):
+                t[0], t[1] = d
+            else:
+                t[2], t[3] = d
+            lim = mesh_warp.MAX_TANGENT
+            t = [min(lim, max(-lim, v)) for v in t]
+            handles = dict(st['mhandles'])
+            handles[i] = t
+            raw = mesh_raw(handles=handles)
+            parsed = mesh_warp.parse(raw)
+            if parsed is None or mesh_warp.folds(parsed) or not mesh_warp.through_pin_ok(parsed, pin()):
+                note.config(fg=T.WARN, text="That would fold the picture over itself; the handle stays where it was.")
+                return False
+            note.config(fg=T.MUTED, text="Changes are on the output now and are saved with the show.")
+            st['mhandles'] = handles
+            set_mesh(raw)
+            draw()
+            return True
+
+        def smooth_point():
+            """The chosen point's own handles removed: its curve is smooth again."""
+            if st['mhandles'].pop(st['msel'], None) is not None:
+                set_mesh(mesh_raw())
+                draw()
+        smooth_btn.config(command=smooth_point)
+        bezier_on.trace_add('write', lambda *_: (mesh_on.set(True) if bezier_on.get() else None, draw()))
 
         def grid_changed(*_):
             if st.get('loading'):
@@ -5706,9 +6978,10 @@ class ControlInterface:
             current = mesh_warp.clean(mesh_raw())
             pts = mesh_warp.resize(current, cols, rows)
             st['mcols'], st['mrows'] = cols, rows
-            if current is not None and self._set_output_mesh(st['display'], mesh_raw(pts)) is False:
+            st['mhandles'] = {}                       # the shape is kept by the new points (smooth)
+            if current is not None and set_mesh(mesh_raw(pts)) is False:
                 pts = mesh_warp.identity(cols, rows)        # the resampled shape folds: start flat
-                self._set_output_mesh(st['display'], None)
+                set_mesh(None)
                 note.config(fg=T.WARN, text="The mesh could not keep its shape at that size; it is flat again.")
             st['mpts'] = pts
             st['msel'] = min(st['msel'], len(pts) - 1)
@@ -5719,7 +6992,8 @@ class ControlInterface:
 
         def reset_mesh():
             st['mpts'] = mesh_warp.identity(st['mcols'], st['mrows'])
-            self._set_output_mesh(st['display'], None)
+            st['mhandles'] = {}
+            set_mesh(None)
             note.config(fg=T.MUTED, text="Mesh reset: the picture fills the corner pin again.")
             draw()
 
@@ -5733,6 +7007,18 @@ class ControlInterface:
             return min(d)
 
         def press(ev):
+            st['hdrag'] = None
+            if mesh_on.get() and bezier_on.get():          # a handle of the chosen point first
+                for name, (hx, hy) in handle_points().items():
+                    try:
+                        px_, py_ = to_canvas(*to_out(hx, hy))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if (px_ - ev.x) ** 2 + (py_ - ev.y) ** 2 <= 8 ** 2:
+                        st['hdrag'] = name
+                        st['drag'] = True
+                        canvas.focus_set()
+                        return
             dist, i = nearest(ev)
             if mesh_on.get():
                 st['msel'] = i
@@ -5746,13 +7032,16 @@ class ControlInterface:
             if not st['drag']:
                 return
             x, y = (ev.x - M) / CW, (ev.y - M) / ch()
-            if mesh_on.get():
+            if st.get('hdrag'):
+                commit_handle(st['hdrag'], *from_out(x, y))
+            elif mesh_on.get():
                 commit_mesh(st['msel'], *from_out(x, y))
             else:
                 commit(st['sel'], x, y)
 
         def release(_ev):
             st['drag'] = False
+            st['hdrag'] = None
 
         def nudge(dx, dy, ev):
             step = 10 if ev.state & 0x1 else 1
@@ -5767,7 +7056,7 @@ class ControlInterface:
 
         def reset():
             st['corners'] = [list(p) for p in output_warp.IDENTITY]
-            self._set_output_warp(st['display'], None)
+            set_pin(None)
             note.config(fg=T.MUTED, text="Reset: the display shows the picture unwarped.")
             draw()
 
@@ -5779,8 +7068,8 @@ class ControlInterface:
             canvas.bind(f'<Shift-{key}>', lambda e, d=d: nudge(d[0], d[1], e))
         for i in range(4):
             canvas.bind(f'{i + 1}', lambda e, i=i: (st.update(sel=i), draw()))
-        disp_box.bind('<<ComboboxSelected>>', lambda e: (st.update(display=int(disp_var.get().split()[-1]), sel=0),
-                                                         load()))
+        disp_box.bind('<<ComboboxSelected>>', lambda e: (st.update(display=int(disp_var.get().split()[-1]), sel=0,
+                                                                   surface=None), load()))
         btns = tk.Frame(body, bg=T.SURFACE)
         btns.pack(fill='x', pady=(10, 0))
         tk.Button(btns, text="Close", width=9, command=win.destroy).pack(side='right')
@@ -5796,7 +7085,11 @@ class ControlInterface:
                    'blend_vars': blend_vars, 'mesh_on': mesh_on, 'cols_var': cols_var, 'rows_var': rows_var,
                    'commit_mesh': commit_mesh, 'reset_mesh': reset_mesh, 'to_out': to_out,
                    'nudge': nudge, 'canvas': canvas, 'note': note, 'readout': readout, 'M': M, 'CW': CW,
-                   'ch': ch}                              # for tests
+                   'ch': ch, 'mask_set': mask_set, 'mask_inv': mask_inv, 'mask_lbl': mask_lbl,
+                   'bezier_on': bezier_on, 'handle_points': handle_points, 'commit_handle': commit_handle,
+                   'smooth_point': smooth_point, 'add_surface': add_surface, 'delete_surface': delete_surface,
+                   'surf_var': surf_var, 'choose_surface': choose_surface, 'src_vars': src_vars,
+                   'srot_var': srot_var, 'sname_var': sname_var, 'surf_note': surf_note}   # for tests
         return win
 
     @staticmethod
@@ -5816,6 +7109,42 @@ class ControlInterface:
             self.output_blends[key] = new
         self._set_dirty_flag()
         self.render_command_queue.put({'action': 'set_blends', 'blends': dict(self.output_blends)})
+        self.set_preview_dirty()
+
+    def _set_output_surfaces(self, display, raw):
+        """The surfaces of display `display` (output_surfaces.py; an empty list: none)."""
+        key = str(display)
+        new = output_surfaces.clean(raw)
+        if self.output_surfaces.get(key, []) == new:
+            return
+        if new:
+            self.output_surfaces[key] = new
+        else:
+            self.output_surfaces.pop(key, None)
+        self._set_dirty_flag()
+        self.render_command_queue.put({'action': 'set_surfaces', 'surfaces': dict(self.output_surfaces)})
+        self.set_preview_dirty()
+
+    def _set_output_surfaces_all(self, surfaces):
+        """Every display's surfaces at once (an output preset)."""
+        new = {str(k): output_surfaces.clean(v) for k, v in (surfaces or {}).items() if output_surfaces.clean(v)}
+        if new != self.output_surfaces:
+            self.output_surfaces = new
+            self.render_command_queue.put({'action': 'set_surfaces', 'surfaces': dict(self.output_surfaces)})
+
+    def _set_output_mask(self, display, raw):
+        """Mask picture for display `display` ({'image', 'invert'}; None: no mask)."""
+        key = str(display)
+        new = output_mask.clean(raw) if raw else None
+        if self.output_masks.get(key) == new:
+            return
+        if new is None:
+            self.output_masks.pop(key, None)
+        else:
+            self.output_masks[key] = new
+        self._set_dirty_flag()
+        self.render_command_queue.put({'action': 'set_masks', 'masks': dict(self.output_masks)})
+        self.set_preview_dirty()
 
     def _set_output_mesh(self, display, raw):
         """Mesh warp for display `display` from {'cols', 'rows', 'points'}
@@ -5837,6 +7166,7 @@ class ControlInterface:
             self.output_meshes[key] = new
         self._set_dirty_flag()
         self.render_command_queue.put({'action': 'set_meshes', 'meshes': dict(self.output_meshes)})
+        self.set_preview_dirty()
         return True
 
     # -- DMX (Art-Net / sACN) ------------------------------------------------------------
@@ -6063,7 +7393,8 @@ class ControlInterface:
             cues.append({'number': c + 1, 'name': self.cue_names.get(str(c), f'Cue {c+1}'),
                          'cue_number': self._cue_number(c),
                          'has_media': any(self.grid_cells.get((r, c)) for r in range(self.ROWS)),
-                         'notes': self.cue_settings.get(str(c), {}).get('notes')})
+                         'notes': self.cue_settings.get(str(c), {}).get('notes'),
+                         'timecode': self.cue_settings.get(str(c), {}).get('timecode')})
         return {'live': live, 'black': black, 'transition': bool(self.transition_active),
                 'edits_pending': self._live_edits_pending(), 'test_pattern': self._test_pattern is not None,
                 'follow': follow, 'cues': cues, 'clock': self._clock_text(self._cue_clock()),
@@ -6165,6 +7496,11 @@ class ControlInterface:
             self._audio_watchdog()
         except Exception:  # noqa: BLE001
             log.exception("Audio check failed")
+        plugin_ui.drain_calls(self)
+        try:
+            self._backup_tick()
+        except Exception:  # noqa: BLE001 - the backup link never stops remote control
+            log.exception("Backup link failed")
         for _ in range(20):      # bounded per tick: a flood cannot stall the UI
             try:
                 cmd, arg, addr = self._remote_queue.get_nowait()
@@ -6183,7 +7519,11 @@ class ControlInterface:
         return out
 
     def _timecode_source(self):
-        """('ltc' or 'mtc', the newest time): LTC when Follow LTC is on, else MIDI."""
+        """('plugin', 'ltc' or 'mtc', the newest time): a plugin's timecode while it feeds one
+        (PluginApp.feed_timecode, e.g. a timeline), else LTC when Follow LTC is on, else MIDI."""
+        pt = getattr(self, '_plugin_timecode', None)
+        if pt is not None and time.monotonic() - pt[5] < PLUGIN_TIMECODE_STALE:
+            return 'plugin', pt
         if self.ltc_enabled:
             src = getattr(self, '_ltc', None)
             return 'ltc', (src.timecode if src is not None else None)
@@ -6214,7 +7554,7 @@ class ControlInterface:
         now_s = timecode.seconds(tc, fps)
         prev, self._tc_prev_s = getattr(self, '_tc_prev_s', None), now_s
         self._refresh_ready()
-        following = {'ltc': self.ltc_enabled, 'mtc': self.midi_timecode}.get(
+        following = {'ltc': self.ltc_enabled, 'mtc': self.midi_timecode, 'plugin': True}.get(
             src, self.midi_timecode or self.ltc_enabled)
         if not following or not self.re:
             return None
@@ -6292,8 +7632,32 @@ class ControlInterface:
             self._remote_layer_effect(arg[0] - 1, arg[1], arg[2])
         elif cmd == 'display_effect':
             self._remote_display_effect(arg[0], arg[1], arg[2])
+        elif cmd == 'tap':
+            self._tap_tempo()
+        elif cmd == 'bpm':
+            self._set_tempo(arg)
+        elif cmd in remote_control.LAYER_COMMANDS:
+            self._remote_layer_anim(None if arg is None else arg - 1, 'in' if cmd == 'layer_in' else 'out')
+        elif cmd == 'grid':
+            self._midi_grid_press(arg)
+        elif cmd in ('launch', 'stop_layer'):
+            if not self.clip_mode:
+                log.warning(f"Remote {cmd}: ignored, Show › Clip Launch Mode is off")
+            elif cmd == 'launch':
+                self._launch_cell(arg[0] - 1, arg[1] - 1)
+            else:
+                self._stop_row(arg - 1)
         elif cmd == 'fader':
             self._midi_fader(*arg)
+
+    def _remote_layer_anim(self, row, which):
+        """A layer's entrance or exit now, by remote control (animation.py): `row` of the
+        cue on the output (0 = first), or every layer (None). Played by the render thread."""
+        if self.active_col is None:
+            log.info(f"Remote layer {which}: nothing on the output")
+            return False
+        self.render_command_queue.put({'action': 'anim_trigger', 'row': row, 'which': which})
+        return True
 
     def _midi_fader(self, i, v):
         """A MIDI fader (Control Change 0-127) set to an effect input (MIDI Setup)."""
@@ -6330,6 +7694,8 @@ class ControlInterface:
             log.warning("Remote effect: nothing is on the output")
             return False
         layer = next((l for r, l in prog['layers'].items() if prog['rows'].get(r, r) == row), None)
+        if self.clip_mode and (self._clips.get(row) or {}).get('col') is not None:
+            col = self._clips[row]['col']           # the cell this layer's clip came from
         effects = isf.layer_stack(layer)
         if not effects:
             log.warning(f"Remote effect: layer {row + 1} of the live cue has no effect")
@@ -6340,7 +7706,7 @@ class ControlInterface:
             log.warning(f"Remote effect: no effect on layer {row + 1} has an input {input_name!r} "
                         f"that takes {values!r}")
             return False
-        effects[i] = {'name': fx['name'], 'inputs': dict(fx['inputs'], **{inp['NAME']: v})}
+        effects[i] = dict(fx, inputs=dict(fx['inputs'], **{inp['NAME']: v}))
         for d in (layer, layer.get('position')):
             if isinstance(d, dict):
                 d['effects'] = copy.deepcopy(effects)
@@ -6348,7 +7714,7 @@ class ControlInterface:
         pos = self.cell_positions.get((row, col))
         cell = isf.layer_stack(pos)
         if [f['name'] for f in cell] == [f['name'] for f in effects]:
-            cell[i] = {'name': fx['name'], 'inputs': dict(cell[i]['inputs'], **{inp['NAME']: v})}
+            cell[i] = dict(cell[i], inputs=dict(cell[i]['inputs'], **{inp['NAME']: v}))
             new_pos = {k: val for k, val in pos.items() if k != 'effect'}
             new_pos['effects'] = cell
             self.cell_positions[(row, col)] = new_pos
@@ -6368,7 +7734,7 @@ class ControlInterface:
             log.warning(f"Remote effect: no effect of Display {display} has an input {input_name!r} "
                         f"that takes {values!r}")
             return False
-        effects[i] = {'name': fx['name'], 'inputs': dict(fx['inputs'], **{inp['NAME']: v})}
+        effects[i] = dict(fx, inputs=dict(fx['inputs'], **{inp['NAME']: v}))
         self.output_effects[str(display)] = effects
         self._set_dirty_flag()
         self._remote_out_fx_send = True
@@ -6384,6 +7750,9 @@ class ControlInterface:
             prog = self._program
             if prog is None or prog['col'] is None or getattr(self, 'transition_active', False):
                 return          # a fade owns the output; its end shows the cue as it now is
+            if self.clip_mode:
+                self._send_clips()          # keeps a launch that is waiting for its beat
+                return
             self.render_command_queue.put(dict(self._output_routing(), action='render',
                                                layers=self._program_layers(), transition_state={'active': False}))
             self.set_preview_dirty()
@@ -6394,7 +7763,7 @@ class ControlInterface:
             return []
         n = len(self.re.monitors)
         if self.screen_var.get() == self.MULTIPLE:
-            used = sorted({s for s in self.layer_screens.values() if s is not None and 0 <= s < n})
+            used = sorted({s for s in self._assigned_screens(self.MULTIPLE) if 0 <= s < n})
             return used or list(range(n))
         if self.screen_var.get() == self.SPAN:
             return self._span_displays()
@@ -6427,7 +7796,12 @@ class ControlInterface:
             [(f"Display {sidx}", [sidx], (self.re.monitors[sidx].width, self.re.monitors[sidx].height))
              for sidx in screens]
         for i, (label, scr, (w, h)) in enumerate(groups):
-            path = test_patterns.ensure_file(kind, w, h, label, out_dir)
+            parts = None
+            if kind == 'surfaces':              # each surface's part of the picture, of the group's first display
+                parts = [(x['name'], (x['source'][0] * w, x['source'][1] * h, x['source'][2] * w,
+                                      x['source'][3] * h), float(x.get('rotation', 0.0)))
+                         for x in self.output_surfaces.get(str(scr[0]), [])] or None
+            path = test_patterns.ensure_file(kind, w, h, label, out_dir, *([parts] if parts else []))
             layers[i] = {'path': path, 'screens': list(scr), 'order': i, 'loop': True, 'opacity': 1.0,
                          'position': {'x': 0.5, 'y': 0.5, 'scale_x': 1.0, 'scale_y': 1.0, 'rotation': 0}}
         saved = self._test_pattern['saved'] if self._test_pattern is not None else copy.deepcopy(self._program)
@@ -6488,13 +7862,18 @@ class ControlInterface:
         log.info("Blackout")
         transition_type, duration = self._transition_for(None)
         from_layers = self._program_layers()
-        if transition_type == self.NONE or duration <= 0 or not getattr(self, 'transition_thread', None):
+        # Clip launch mode: nothing stays launched; a launch still waiting for its beat is not on
+        # the output yet (the program already has it), so the output cuts to black rather than fade it in.
+        waiting = self.clip_mode and self._clip_at > self.tempo.clock()
+        self._clips, self._clip_at = {}, 0.0
+        if waiting or transition_type == self.NONE or duration <= 0 or not getattr(self, 'transition_thread', None):
             self._set_program(None, {})
             self.render_command_queue.put(dict(self._output_routing(), action='render', layers={},
                                                transition_state={'active': False}))
             self._update_active_players()
             self._highlight_live_column()
             self._refresh_live_edit_ui()
+            self.set_preview_dirty()         # a cut to black: a still cue's preview was left showing it
             return
         self.transition_from_layers = from_layers
         self.transition_to_layers = {}
@@ -6507,7 +7886,8 @@ class ControlInterface:
         self.transition_thread.start_transition(from_layers, {}, duration, None,
                                                 {k: r[k] for k in ('output_mode', 'target_monitor',
                                                                    'all_assigned_screens', 'gui_monitor')},
-                                                curve=self._curve_for(transition_type, from_layers, {}))
+                                                curve=self._curve_for(transition_type, from_layers, {}),
+                                                style=self._transition_style(None, transition_type))
 
     # -- cue settings dialog --------------------------------------------------
     @_locked_out
@@ -6534,8 +7914,8 @@ class ControlInterface:
 
         default_type, default_dur = self.transition_var.get(), self.transition_timing_var.get()
         lab("Transition", 1)
-        tchoices = [f"Show default ({default_type}, {default_dur} s)", "None (cut)", "Fade", "Smooth Fade",
-                    "Dip to Black"]
+        tchoices = [f"Show default ({default_type}, {default_dur} s)", "None (cut)"] + \
+            list(project_schema.TRANSITION_TYPES[1:])
         tvar = tk.StringVar(value={None: tchoices[0], 'None': tchoices[1]}.get(cs.get('transition'),
                                                                                cs.get('transition') or tchoices[0]))
         ttk.Combobox(win, textvariable=tvar, values=tchoices, state='readonly', width=31).grid(
@@ -6544,45 +7924,80 @@ class ControlInterface:
         dvar = tk.StringVar(value='' if cs.get('duration') is None else f"{cs['duration']:g}")
         tk.Entry(win, textvariable=dvar, width=8).grid(row=2, column=1, sticky='w')
         Label(win, text="blank = show default", bg=T.SURFACE, fg='#aaa').grid(row=2, column=2, sticky='w')
+        # Wipe, Push, Iris and Image Wipe chosen here: their side, soft edge and picture
+        style_box = Frame(win, bg=T.SURFACE)
+        style_box.grid(row=3, column=0, columnspan=3, sticky='w')
+        own = {k[len('transition_'):]: v for k, v in cs.items()
+               if k in ('transition_from', 'transition_soft', 'transition_image')}
+        style_form = self._transition_style_form(style_box, {**(self.transition_options or {}), **own}, 0)
 
-        lab("Then", 3)
+        def show_style(*_):
+            if tvar.get() in transitions.KINDS:
+                style_box.grid()
+            else:
+                style_box.grid_remove()
+        tvar.trace_add('write', show_style)
+        show_style()
+
+        lab("Then", 4)
         fchoices = ["Wait for GO", "Continue to the next cue after\u2026", "Continue when its videos end"]
         f = cs.get('follow') or {}
         fvar = tk.StringVar(value=fchoices[0] if not f else (fchoices[1] if f['mode'] == 'after' else fchoices[2]))
         ttk.Combobox(win, textvariable=fvar, values=fchoices, state='readonly', width=31).grid(
-            row=3, column=1, columnspan=2, sticky='w')
-        lab("Seconds", 4)
+            row=4, column=1, columnspan=2, sticky='w')
+        lab("Seconds", 5)
         svar = tk.StringVar(value=f"{f.get('seconds', 5.0):g}")
-        tk.Entry(win, textvariable=svar, width=8).grid(row=4, column=1, sticky='w')
-        Label(win, text="for \u201cafter\u2026\u201d", bg=T.SURFACE, fg='#aaa').grid(row=4, column=2, sticky='w')
+        tk.Entry(win, textvariable=svar, width=8).grid(row=5, column=1, sticky='w')
+        Label(win, text="for \u201cafter\u2026\u201d", bg=T.SURFACE, fg='#aaa').grid(row=5, column=2, sticky='w')
 
-        lab("Timecode", 5)
+        lab("Timecode", 6)
         tc_var = tk.StringVar(value=cs.get('timecode', ''))
         tc_entry = tk.Entry(win, textvariable=tc_var, width=12)
-        tc_entry.grid(row=5, column=1, sticky='w')
-        Label(win, text="HH:MM:SS:FF, blank = none", bg=T.SURFACE, fg='#aaa').grid(row=5, column=2, sticky='w')
+        tc_entry.grid(row=6, column=1, sticky='w')
+        Label(win, text="HH:MM:SS:FF, blank = none", bg=T.SURFACE, fg='#aaa').grid(row=6, column=2, sticky='w')
         CreateToolTip(tc_entry, "With MIDI Setup > Follow MIDI timecode or LTC Setup > Follow LTC on, VisualDeck "
                                 "goes to this cue when the running timecode reaches this time.")
 
         ready_var = tk.BooleanVar(value=bool(cs.get('ready')))
         ready_chk = ttk.Checkbutton(win, text="Keep ready (videos loaded and paused, like the next cue)",
                                     variable=ready_var)
-        ready_chk.grid(row=6, column=1, columnspan=2, sticky='w', pady=3)
+        ready_chk.grid(row=7, column=1, columnspan=2, sticky='w', pady=3)
         CreateToolTip(ready_chk, "For a cue you jump to out of order (a standby, an encore): going to it is "
                                  f"as quick as GO. Each such cue keeps a decoder busy; at most {self.MAX_READY} "
                                  "are kept ready.")
-        lab("Notes", 7)
+        lab("Notes", 8)
         notes = tk.Text(win, width=40, height=5, wrap='word')
         notes.insert('1.0', cs.get('notes', ''))
-        notes.grid(row=7, column=1, columnspan=2, sticky='w', pady=3)
+        notes.grid(row=8, column=1, columnspan=2, sticky='w', pady=3)
+        lab("Actions", 9)
+        actions = list(cs.get('actions') or [])
+        act_row = Frame(win, bg=T.SURFACE)
+        act_row.grid(row=9, column=1, columnspan=2, sticky='w', pady=3)
+        act_lbl = Label(act_row, bg=T.SURFACE, fg='#ccc', anchor='w', justify='left', wraplength=230,
+                        text=plugin_ui.actions_summary(self.plugin_manager, actions))
+
+        def actions_done(new):
+            actions[:] = new
+            act_lbl.config(text=plugin_ui.actions_summary(self.plugin_manager, actions))
+        Button(act_row, text="Edit\u2026", command=lambda: plugin_ui.open_cue_actions(
+            self, win, actions, actions_done)).pack(side='left')
+        act_lbl.pack(side='left', padx=(8, 0))
         err = Label(win, text='', bg=T.SURFACE, fg='#ff8888', anchor='w')
-        err.grid(row=8, column=0, columnspan=3, sticky='w')
+        err.grid(row=10, column=0, columnspan=3, sticky='w')
 
         def ok():
             try:
                 values = self._cue_settings_from_form(tvar.get(), tchoices, dvar.get(), fvar.get(), fchoices,
                                                       svar.get(), notes.get('1.0', 'end'), number_var.get(),
                                                       tc_var.get(), ready_var.get())
+                if actions:
+                    values['actions'] = project_schema.clean_cue_actions(actions)
+                if values.get('transition') in transitions.KINDS:
+                    st = style_form['values']()
+                    values['transition_from'] = st['from']
+                    values['transition_soft'] = st['soft']
+                    if st.get('image'):
+                        values['transition_image'] = st['image']
                 taken = self._cue_number_taken(values.get('number'), col)
                 if taken is not None:
                     raise ValueError(f"Number {values['number']} is already used by "
@@ -6594,11 +8009,13 @@ class ControlInterface:
             win.destroy()
 
         btns = Frame(win, bg=T.SURFACE)
-        btns.grid(row=9, column=0, columnspan=3, sticky='e', pady=(8, 0))
+        btns.grid(row=11, column=0, columnspan=3, sticky='e', pady=(8, 0))
         Button(btns, text="Cancel", command=win.destroy).pack(side='right')
         Button(btns, text="OK", width=8, command=ok).pack(side='right', padx=6)
         win.bind('<Escape>', lambda e: win.destroy())
-        win._vd = {'ready_var': ready_var, 'ok': ok, 'err': err}           # for tests
+        win._vd = {'ready_var': ready_var, 'ok': ok, 'err': err, 'actions': actions,
+                   'actions_done': actions_done, 'actions_label': act_lbl,
+                   'transition': tvar, 'style': style_form, 'style_box': style_box}   # for tests
         return win
 
     @staticmethod
@@ -6669,16 +8086,182 @@ class ControlInterface:
     def _select_column_immediate_cut(self, col):
         self._cut_to_column(col)
 
+
+    # -- clip launch mode ----------------------------------------------------------------------
+    def _set_clip_mode(self, on):
+        """Show › Clip Launch Mode. The output keeps what it shows: turned on, its layers count
+        as launched from the live cue; turned off, GO and the cues work as usual again."""
+        on = bool(on)
+        var = getattr(self, 'clip_mode_var', None)
+        if var is not None and var.get() != on:
+            var.set(on)
+        if on == self.clip_mode:
+            return
+        self.clip_mode = on
+        try:
+            self._update_tempo_ui(force=True)
+        except Exception:  # noqa: BLE001 - no tempo row yet
+            pass
+        prog = self._program
+        if on and prog is not None and prog['col'] is not None:
+            self._clips = {r: {'col': prog['col'], 'at': 0.0, 'prev': None} for r in prog['layers']}
+        else:
+            self._clips = {}
+        self._clip_at = 0.0
+        self._cancel_follow()
+        self._set_dirty_flag()
+        log.info(f"Clip launch mode {'on' if on else 'off'}")
+        self._update_clip_ui(force=True)
+        self._refresh_live_edit_ui()
+
+    def _launch_time(self):
+        """When a launch now takes effect: now, or the next beat or bar of the tempo
+        (Show \u203a Launch Clips); never before a launch already waiting."""
+        now = self.tempo.clock()
+        q = tempo_mod.QUANTA.get(self.launch_quantize, 0)
+        at = self.tempo.next_time(q, now) if q else now
+        return max(at, self._clip_at) if self._clip_at > now else at
+
+    def _launch_cell(self, row, col):
+        """Clip launch mode: play cell (row, col) on its layer from the launch time, in place of
+        what that layer plays; the cell already playing on its layer stops it instead."""
+        if not self.re or self.transition_active or not (0 <= row < self.ROWS and 0 <= col < self.COLS):
+            return False
+        cur = self._clips.get(row)
+        if cur is not None and cur.get('col') == col:
+            return self._stop_row(row)
+        if not self.grid_cells.get((row, col)):
+            return False
+        act = next(self._activation_seq)
+        layer = self._get_layers_for_col(col, activation=act).get(row)
+        if layer is None:
+            return False
+        at = self._launch_time()
+        layers = self._program_layers() if self._program is not None and self._program['col'] is not None else {}
+        layers[row] = layer
+        self._clips[row] = {'col': col, 'at': at, 'prev': cur.get('col') if cur else None}
+        log.info(f"Launch: layer {row + 1} plays cue {col + 1}'s clip"
+                 + (f" on the next {self.launch_quantize}" if at > self.tempo.clock() + 1e-3 else ""))
+        self._send_clips(layers, at)
+        return True
+
+    def _stop_row(self, row):
+        """Clip launch mode: stop what layer `row` plays, from the launch time."""
+        cur = self._clips.get(row)
+        if not self.re or self.transition_active or cur is None or cur.get('col') is None:
+            return False
+        at = self._launch_time()
+        layers = self._program_layers() if self._program is not None else {}
+        layers.pop(row, None)
+        self._clips[row] = {'col': None, 'at': at, 'prev': cur['col']}
+        log.info(f"Launch: layer {row + 1} stops")
+        self._send_clips(layers, at)
+        return True
+
+    def _launch_scene(self, col):
+        """Clip launch mode: cue column `col` as a scene, from the launch time: every layer
+        plays its cell in that column, and layers with none there stop. GO launches the next
+        one, BACK the one before, a click on the cue's header that one."""
+        if not self.re or self.transition_active:
+            return False
+        col = max(0, min(int(col), self.COLS - 1))
+        act = self._claim_activation(col)            # the preloaded scene's decoders, when it was
+        layers = self._get_layers_for_col(col, activation=act)
+        at = self._launch_time()
+        old = self._clips
+        clips = {r: {'col': col, 'at': at, 'prev': (old.get(r) or {}).get('col')} for r in layers}
+        for r, e in old.items():
+            if r not in layers and e.get('col') is not None:
+                clips[r] = {'col': None, 'at': at, 'prev': e['col']}
+        self._clips = clips
+        self.active_col = col
+        self._live_activation = {col: act}
+        log.info(f"Launch: cue {col + 1} as a scene" + (f" on the next {self.launch_quantize}"
+                                                        if at > self.tempo.clock() + 1e-3 else ""))
+        self._send_clips(layers, at)
+        delay = max(0, int(round((at - self.tempo.clock()) * 1000)))
+        if delay:
+            self.root.after(delay, lambda c=col: self._cue_started(c))
+        else:
+            self._cue_started(col)
+        self._update_cue_dropdown()
+        return True
+
+    def _send_clips(self, layers=None, at=None):
+        """Put the launched clips on the output (`layers`: as they will be; default: the program
+        as it is) from `at`, or from the launch already waiting, so nothing jumps ahead of it."""
+        if layers is None:
+            layers = self._program_layers() if self._program is not None else {}
+        now = self.tempo.clock()
+        if at is None and self._clip_at > now:
+            at = self._clip_at
+        command = dict(self._output_routing(), action='render', layers=layers,
+                       transition_state={'active': False}, preroll=True)
+        if at is not None and at > now:
+            command['at'] = at
+            self._clip_at = at
+        self._set_program(self.active_col, layers)
+        self.render_command_queue.put(command)
+        self._update_active_players()
+        self.set_preview_dirty()
+        self._refresh_live_edit_ui()
+        self._update_clip_ui(force=True)
+
+    def _clip_cell_state(self, row, col, now=None):
+        """'playing', 'queued' (starts at the launch time), 'stopping' or None for a cell."""
+        e = self._clips.get(row)
+        if not self.clip_mode or e is None:
+            return None
+        now = self.tempo.clock() if now is None else now
+        if now >= e['at']:
+            return 'playing' if e['col'] == col else None
+        if e['col'] == col:
+            return 'queued'
+        if e.get('prev') == col:
+            return 'stopping' if e['col'] is None else 'playing'
+        return None
+
+    CLIP_COLORS = {'playing': (T.GO, 3), 'queued': (T.WARN, 3), 'stopping': (T.STOP, 3), None: ('black', 1)}
+
+    def _update_clip_ui(self, force=False):
+        """Cell borders in clip launch mode (about 15 times a second): green plays, amber blinks
+        until its launch time, red blinks until its layer stops."""
+        now = self.tempo.clock()
+        for r, e in list(self._clips.items()):              # stopped rows are done once stopped
+            if e.get('col') is None and now >= e['at']:
+                del self._clips[r]
+        blink = int(now * 4) % 2 == 0
+        seen = getattr(self, '_clip_borders', {})
+        if force:
+            seen = {}
+        out = {}
+        for (r, c), frm in getattr(self, 'frames_by_position', {}).items():
+            st = self._clip_cell_state(r, c, now)
+            color, width = self.CLIP_COLORS[st]
+            if st in ('queued', 'stopping') and not blink:
+                color, width = self.CLIP_COLORS[None]
+            out[(r, c)] = (color, width)
+            if seen.get((r, c), ('black', 1)) != (color, width) or force:
+                try:
+                    frm.config(highlightbackground=color, highlightcolor=color, highlightthickness=width)
+                except tk.TclError:
+                    pass
+        self._clip_borders = out
+
     def _cut_to_column(self, col):
         """Cut to `col`. The render thread keeps the current cue on screen until
         the new cue's videos have a frame (preroll), so a cut never shows black.
         Selecting the live cue again restarts its videos (new activation)."""
+        if self.clip_mode:
+            self._launch_scene(col)                  # a cue in clip launch mode: its scene
+            return
         col = max(0, min(col, self.COLS - 1))
         self.active_col = col
         self._live_activation = {col: self._claim_activation(col)}
         self._highlight_live_column()
         layers = self._get_layers_for_col(col)
         self._set_program(col, layers)
+        self._cue_started(col)
         self.render_command_queue.put(dict(self._output_routing(), action='render', preroll=True, layers=layers,
                                            transition_state={'active': False}))
         self._update_cue_dropdown()
@@ -6737,12 +8320,15 @@ class ControlInterface:
         self._highlight_live_column()
         layers = self._get_layers_for_col(col)
         self._set_program(col, layers)
+        self._cue_started(col)
         started = {}
         for k, layer in layers.items():
             layer = dict(layer)
             point = self._start_point(layer['path'], layer.get('position') or {}, t)
             if point:
                 layer.update(point)
+            if layer.get('anim'):
+                layer['anim_t0'] = t                 # its animation as if the cue had run t seconds
             started[k] = layer
         self.render_command_queue.put(dict(self._output_routing(), action='render', preroll=True, layers=started,
                                            transition_state={'active': False}))
@@ -6820,6 +8406,7 @@ class ControlInterface:
         return win
 
     def _trigger_go(self):
+        self._plugin_emit('go')
         if self.presentation_active:
             self._stop_presentation()
         elif self.presentation_mode_var.get():
@@ -6884,7 +8471,15 @@ class ControlInterface:
                 'speed': pos_data.get('speed', 1.0),
                 **{k: pos_data[k] for k in ('brightness', 'contrast', 'saturation', 'mask', 'volume', 'direction',
                                             'in_s', 'out_s', 'effect', 'effects', 'warp') if k in pos_data},
+                'act': activation,
             }
+            anim = animation.clean(pos_data.get('anim'))
+            if anim:
+                layer['anim'] = anim
+                if any(anim.get(k, {}).get('type') == 'fly' for k in ('in', 'out')):
+                    ext = self._layer_extent(p, pos_data, r)
+                    if ext:
+                        layer['extent'] = ext
             if os.path.splitext(p)[1].lower() in VIDEO_EXTS:
                 layer['instance'] = self._instance_key(activation, r, c, p)
                 if hold:
@@ -6892,11 +8487,36 @@ class ControlInterface:
             layers[r] = layer
         return layers
 
+    def _layer_extent(self, path, pos, row):
+        """Half the drawn width and height of a layer in its display's widths and heights
+        (rotation counted as the picture's half diagonal): how far a fly has to start."""
+        try:
+            dims = self.__dict__.setdefault('_media_dims', {})
+            if path not in dims:
+                if live_source.is_live(path):
+                    dims[path] = tuple(self._live_size(path))
+                else:
+                    dims[path] = tuple(self.mm.get_media_info(path)[2:4])
+            mw, mh = dims[path]
+            sw, sh = self._layout_size(self._layer_display(row))
+            if not (mw and mh and sw and sh):
+                return None
+            w = mw * abs(float(pos.get('scale_x', 1.0)))
+            h = mh * abs(float(pos.get('scale_y', 1.0)))
+            if float(pos.get('rotation', 0.0)) % 180:
+                w = h = math.hypot(w, h)
+            return [round(w / sw / 2.0, 4), round(h / sh / 2.0, 4)]
+        except Exception as e:  # noqa: BLE001 - an estimate is used instead
+            log.debug(f"Layer size for its animation unknown ({e})")
+            return None
+
     def _screens_for_row(self, r, output_mode=None):
         output_mode = self.screen_var.get() if output_mode is None else output_mode
         if output_mode == self.MULTIPLE:
             screen_idx = self.layer_screens.get(str(r))  # JSON keys are strings
-            return [screen_idx] if screen_idx is not None else []
+            if screen_idx is None:
+                return []
+            return [screen_idx] + [s for s in self.layer_extra_screens.get(str(r), []) if s != screen_idx]
         if output_mode == self.SPAN:
             return self._span_displays()
         return [self.selected_display] if self.selected_display is not None else []
@@ -6927,7 +8547,9 @@ class ControlInterface:
 
     def _assigned_screens(self, output_mode):
         if output_mode == self.MULTIPLE:
-            return {s for s in self.layer_screens.values() if s is not None}
+            return {s for s in self.layer_screens.values() if s is not None} | \
+                {s for r, extra in self.layer_extra_screens.items() if self.layer_screens.get(r) is not None
+                 for s in extra}
         if output_mode == self.SPAN:
             return set(self._span_displays())
         return set()
@@ -6949,13 +8571,38 @@ class ControlInterface:
         lay = span_mod.layout(self.re.monitors, sp) if sp else None
         if lay is None:
             return {}
-        return {str(i): {'rect': p['rect'], 'canvas': p['canvas']} for i, p in lay[1].items()}
+        return {str(i): dict({'rect': p['rect'], 'canvas': p['canvas']},
+                             **({'rotation': p['rotation']} if p.get('rotation') else {}))
+                for i, p in lay[1].items()}
 
     def _send_regions(self):
         regions = self._span_regions()
         if regions != self._regions_sent:
             self._regions_sent = regions
             self.render_command_queue.put({'action': 'set_regions', 'regions': dict(regions)})
+
+    def _layer_display(self, row):
+        """The display a layer is laid out on: its own in Multiple mode, else the
+        selected one (None when there is no output)."""
+        if self.screen_var.get() == self.MULTIPLE:
+            return self.layer_screens.get(str(row))
+        return self.selected_display
+
+    def _fit_scale(self, path, display):
+        """Scale at which `path` fits inside `display`'s layout (the editor's Fit:
+        whole picture shown, centered, aspect kept), or 1.0 when its size is unknown."""
+        try:
+            if live_source.is_live(path):
+                mw, mh = self._live_size(path)
+            else:
+                _, _, mw, mh = self.mm.get_media_info(path)
+            sw, sh = self._layout_size(display)
+        except Exception as e:
+            log.warning(f"Could not size {path} to its display: {e}")
+            return 1.0
+        if not (mw and mh and sw and sh):
+            return 1.0
+        return min(sw / mw, sh / mh)
 
     def _layout_size(self, display):
         """Pixel size layers on `display` are laid out in: the span's canvas in
@@ -6983,9 +8630,12 @@ class ControlInterface:
                 self.test_pattern_var.set('off')
         self._program = {'col': col, 'layers': copy.deepcopy(layers), 'rows': {r: r for r in layers},
                          'fixed_screens': fixed_screens}
+        if col is None and self._clips:
+            self._clips, self._clip_at = {}, 0.0       # blackout or a test pattern: nothing launched
         current = set(self._live_activation.values()) | set(self._reserved_activation.values())
         self._instance_alias = {k: v for k, v in self._instance_alias.items() if k[0] in current}
         self._highlight_live_column()   # header colors, notes, Blackout button follow the program
+        self._plugin_program_changed()
 
     def _program_layers(self):
         """The live cue as it is on the output, with current output routing."""
@@ -7013,6 +8663,8 @@ class ControlInterface:
         prog = self._program
         if prog is None or prog['col'] != self.active_col or getattr(self, 'transition_active', False):
             return False
+        if self.clip_mode:
+            return False               # a cell's edits reach the output when it is launched again
         return self._layer_content(prog['layers']) != self._layer_content(self._get_layers_for_col(self.active_col))
 
     def _send_program(self, layers):
@@ -7334,6 +8986,10 @@ class ControlInterface:
         prog = self._program
         if prog is not None and prog['col'] is None:
             pass    # blackout, or the live cue was deleted: keep the output as it is
+        elif self.clip_mode:
+            if prog is not None:
+                self._send_clips()     # the launched clips as they are (routing may have changed)
+            return
         elif self.live_edit_mode == 'live' or prog is None or prog['col'] != self.active_col:
             # Live editing (or nothing on the output yet): show the cue as edited.
             self._send_program(self._get_layers_for_col(self.active_col))
@@ -7378,6 +9034,15 @@ class ControlInterface:
             for i in range(len(self.re.monitors)):
                 display_label = f"✓ Display {i}" if current_screen == i else f"  Display {i}"
                 menu.add_command(label=display_label, command=lambda r=row, idx=i: self._set_layer_output(r, idx))
+            if current_screen is not None and len(self.re.monitors) > 1:
+                also = Menu(menu, tearoff=0)
+                extra = self.layer_extra_screens.get(str(row), [])
+                for i in range(len(self.re.monitors)):
+                    if i != current_screen:
+                        also.add_command(label=("✓ " if i in extra else "  ") + f"Display {i}",
+                                         command=lambda r=row, idx=i: self._toggle_layer_extra(r, idx))
+                menu.add_separator()
+                menu.add_cascade(label="Also on", menu=also)
         
         # Position and show the menu
         btn = self.layer_setting_widgets[row]
@@ -7392,8 +9057,14 @@ class ControlInterface:
         if screen_index is None:
             if row_str in self.layer_screens:
                 del self.layer_screens[row_str]
+            self.layer_extra_screens.pop(row_str, None)
         else:
             self.layer_screens[row_str] = screen_index
+            extra = [s for s in self.layer_extra_screens.get(row_str, []) if s != screen_index]
+            if extra:
+                self.layer_extra_screens[row_str] = extra
+            else:
+                self.layer_extra_screens.pop(row_str, None)
         
         log.info(f"Set Layer {row+1} output to: {'Display ' + str(screen_index) if screen_index is not None else 'None'}")
         
@@ -7401,6 +9072,241 @@ class ControlInterface:
         for c in range(self.COLS):
             self._update_cell_preview(row, c)
             
+        self._trigger_column()
+        self._set_dirty_flag()
+
+    # -- backup machine (backup.py) ---------------------------------------------------------
+    def _stop_backup(self):
+        if self._backup_sender is not None:
+            self._backup_sender.close()
+            self._backup_sender = None
+        if self._backup_listener is not None:
+            self._backup_listener.stop()
+            self._backup_listener = None
+
+    def _restart_backup(self):
+        """Start this computer's side of the backup link (Window > Backup), or none."""
+        self._stop_backup()
+        self._backup_last, self._backup_joined, self._backup_lost = None, True, False
+        self._backup_following = True
+        self._backup_sent_key = None
+        if self.backup_role == 'main' and self.backup_peer:
+            self._backup_sender = backup_mod.Sender(self.backup_peer, self.backup_port)
+            self._backup_hash = backup_mod.show_hash(self.current_project_path)
+            log.info(f"Backup: this is the main computer; sending to {self.backup_peer}:{self.backup_port}")
+        elif self.backup_role == 'backup':
+            try:
+                self._backup_listener = backup_mod.Listener(self.backup_port, main=self.backup_peer or None)
+                self._backup_listener.start()
+                log.info(f"Backup: this is the backup; following "
+                         f"{self.backup_peer or 'the first main computer heard'} on port {self.backup_port}")
+            except OSError as e:
+                self._backup_listener = None
+                log.error(f"Backup: cannot listen on port {self.backup_port}: {e}")
+
+    def _backup_state(self):
+        prog = self._program or {}
+        col = prog.get('col')
+        black = col is None and not prog.get('fixed_screens')
+        if self.transition_active:                       # a fade has begun: the backup starts its own now
+            col = getattr(self, 'transition_target_col', col)
+            black = col is None
+        return {'show': os.path.basename(self.current_project_path or ''), 'hash': self._backup_hash,
+                'col': col, 'act': self._cue_start_seq, 'black': bool(black),
+                'elapsed': round(time.monotonic() - self._cue_started_at, 3),
+                'number': self._cue_number(col) if col is not None else None,
+                'name': self.cue_names.get(str(col)) if col is not None else None}
+
+    def _backup_tick(self, now=None):
+        now = time.monotonic() if now is None else now
+        if self._backup_sender is not None:
+            st = self._backup_state()
+            key = (st['col'], st['act'], st['black'])
+            if key != self._backup_sent_key or now - self._backup_sent_at >= backup_mod.SEND_PERIOD:
+                self._backup_sender.send(st)
+                self._backup_sent_key, self._backup_sent_at = key, now
+            return
+        lis = self._backup_listener
+        if lis is None:
+            return
+        silent = lis.silent_for(now)
+        if silent is not None and silent > backup_mod.LOST_AFTER and not self._backup_lost:
+            self._backup_lost = True
+            log.warning(f"Backup: the main computer has not been heard for {silent:.1f} s")
+            self._plugin_emit('main_lost', silent=silent)
+        elif silent is not None and silent <= backup_mod.LOST_AFTER and self._backup_lost:
+            self._backup_lost = False
+            log.info("Backup: the main computer is heard again")
+            self._plugin_emit('main_back')
+        state = lis.take()
+        if state is None or not self._backup_following or not self._ui_ready:
+            return
+        action = backup_mod.decide(self._backup_last, state, self._backup_joined)
+        if action is None:
+            return
+        if self._backup_apply(action, state):
+            self._backup_last, self._backup_joined = state, False
+
+    def _backup_apply(self, action, state):
+        """Do what the main computer did. False if it cannot be done now (it is tried again)."""
+        if self.transition_active or not self.re:
+            return False
+        if state.get('hash') and self._backup_hash and state['hash'] != self._backup_hash and \
+                not getattr(self, '_backup_warned_hash', False):
+            self._backup_warned_hash = True
+            log.warning(f"Backup: the main computer's show ({state.get('show')}) is not the same file as this "
+                        f"one; cues are followed by position")
+        kind = action[0]
+        if kind == 'blackout':
+            self._blackout()
+        elif kind == 'cue':
+            if not 0 <= action[1] < self.COLS:
+                return True
+            self._go_to_cue(action[1])
+        elif kind == 'start_from':
+            if not 0 <= action[1] < self.COLS:
+                return True
+            self._cut_to_column_at(action[1], action[2])
+        log.info(f"Backup: followed the main computer: {kind} {action[1:] if len(action) > 1 else ''}".rstrip())
+        return True
+
+    def _take_over(self):
+        """The backup stops following the main computer and runs the show itself (Ctrl+Shift+T)."""
+        if self.backup_role != 'backup' or not self._backup_following:
+            return False
+        self._backup_following = False
+        self._backup_took_over_at = time.time()
+        log.warning("Backup: TAKE OVER: this computer runs the show now; it no longer follows the main one")
+        self._plugin_emit('took_over')
+        return True
+
+    def _follow_main_again(self):
+        if self.backup_role == 'backup':
+            self._backup_following, self._backup_last, self._backup_joined = True, None, True
+            log.info("Backup: following the main computer again")
+
+    def _backup_status(self):
+        """One line for Output Health and Window > Backup."""
+        if self.backup_role == 'main':
+            snd = self._backup_sender
+            if snd is None:
+                return "main computer, but no backup address is set"
+            return f"main computer: sending to {snd.target[0]}:{snd.target[1]}" + (
+                f" (error: {snd.error})" if snd.error else "")
+        if self.backup_role == 'backup':
+            lis = self._backup_listener
+            if lis is None:
+                return f"backup, but not listening on port {self.backup_port}"
+            silent = lis.silent_for()
+            heard = "the main computer not heard yet" if silent is None else (
+                f"main computer {lis.heard_from} heard {silent:.1f} s ago" if silent <= backup_mod.LOST_AFTER
+                else f"MAIN COMPUTER LOST ({lis.heard_from}, {silent:.0f} s)")
+            return ("following; " if self._backup_following else "IN CONTROL (took over); ") + heard
+        return "off"
+
+    def _open_backup(self):
+        return plugin_ui.open_backup_window(self)
+
+    # -- text and surtitles (text_media.py, text_ui.py) -------------------------------
+    def _add_text_media(self, spec, replace=None):
+        """Draw a text item into its picture and add it to the media list (or, with
+        `replace`, put the new picture in place of the old one in the media list and
+        every cell). Returns the picture's path."""
+        path = text_media.make(spec, text_ui.text_folder(self))
+        self.text_media[path] = text_media.clean(spec)
+        if replace and replace != path:
+            self.text_media.pop(replace, None)
+            self.project_media_paths = [path if p == replace else p for p in self.project_media_paths]
+            changed_cols = set()
+            for (r, c), p in list(self.grid_cells.items()):
+                if p == replace:
+                    self.grid_cells[(r, c)] = path
+                    self._update_cell_preview(r, c)
+                    changed_cols.add(c)
+            if self.active_col in changed_cols:
+                self._trigger_column()          # waits for Update Output with blind editing
+        if path not in self.project_media_paths:
+            self.project_media_paths.append(path)
+        self._build_media_list()
+        self._set_dirty_flag()
+        log.info(f"Text {'changed' if replace else 'added'}: {os.path.basename(path)}")
+        return path
+
+    @_locked_out
+    @_undo_step_op
+    def _add_surtitles(self, titles, style, row, start_col):
+        """One cue per title on layer `row`, from cue position `start_col` on, adding cues at
+        the end when there are not enough. Returns the columns used."""
+        folder = text_ui.text_folder(self)
+        need = start_col + len(titles)
+        old_cols = self.COLS
+        while self.COLS < need:
+            self.COLS += 1
+            for r in range(self.ROWS):
+                self.grid_cells[(r, self.COLS - 1)] = None
+            self.cue_names[str(self.COLS - 1)] = f'Cue {self.COLS}'
+        cols = []
+        for i, title in enumerate(titles):
+            col = start_col + i
+            spec = dict(style, text=title)
+            path = text_media.make(spec, folder)
+            self.text_media[path] = text_media.clean(spec)
+            if path not in self.project_media_paths:
+                self.project_media_paths.append(path)
+            self.grid_cells[(row, col)] = path
+            fit = self._fit_scale(path, self._layer_display(row))
+            self.cell_positions[(row, col)] = {'x': 0.5, 'y': 0.5, 'scale_x': fit, 'scale_y': fit, 'rotation': 0,
+                                               'loop': True}
+            if self.cue_names.get(str(col), f'Cue {col + 1}') == f'Cue {col + 1}':
+                words = title.split()
+                self.cue_names[str(col)] = " ".join(words[:5]) + ("\u2026" if len(words) > 5 else "")
+            cols.append(col)
+        self._build_media_list()
+        self._build_grid()
+        for col in cols:
+            self._update_cell_preview(row, col)
+        self._highlight_live_column()
+        self._update_cue_dropdown()
+        self._update_active_players()
+        if self.active_col in cols:
+            self._trigger_column()
+        self._undo_pending = ('Surtitles', None, {c: c for c in range(old_cols)} if self.COLS > old_cols else None)
+        self._set_dirty_flag()
+        log.info(f"Surtitles: {len(titles)} title(s) on layer {row + 1}, cues {start_col + 1}-{start_col + len(titles)}")
+        return cols
+
+    def _restore_text_media(self):
+        """After opening a show: draw again the text pictures that are missing (another computer)."""
+        made = 0
+        for path, spec in list(self.text_media.items()):
+            if not os.path.exists(path):
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    text_media.render(spec).save(path)
+                    made += 1
+                except OSError as e:
+                    log.warning(f"Could not draw the text picture {path}: {e}")
+        if made:
+            log.info(f"Drew {made} missing text picture(s) again from the show")
+        return made
+
+    @_locked_out
+    def _toggle_layer_extra(self, row, screen_index):
+        """Multiple mode: show the layer on another display too, or not (Display › Also on).
+        Each display keeps its own corner pin, mesh, blend and effects."""
+        row_str = str(row)
+        if self.layer_screens.get(row_str) is None or screen_index == self.layer_screens.get(row_str):
+            return
+        extra = list(self.layer_extra_screens.get(row_str, []))
+        if screen_index in extra:
+            extra.remove(screen_index)
+        else:
+            extra.append(screen_index)
+        if extra:
+            self.layer_extra_screens[row_str] = sorted(extra)
+        else:
+            self.layer_extra_screens.pop(row_str, None)
+        log.info(f"Layer {row + 1} also on: {', '.join(f'Display {s}' for s in sorted(extra)) or 'nothing'}")
         self._trigger_column()
         self._set_dirty_flag()
 
@@ -7500,7 +9406,13 @@ class ControlInterface:
 
     def _show_media_menu(self, event, path):
         menu = Menu(self.root, tearoff=0)
-        if live_source.is_live(path):
+        if path in self.text_media:
+            menu.add_command(label='Edit Text…', command=lambda: text_ui.open_text_dialog(self, path))
+            menu.add_separator()
+        if generators.is_generator(path):
+            menu.add_command(label='Edit Generator…', command=lambda: self._open_generator_dialog(path))
+            menu.add_separator()
+        elif live_source.is_live(path):
             menu.add_command(label='Test Live Source…', command=lambda: self._open_live_source_dialog(path))
             menu.add_separator()
         elif os.path.exists(path):
@@ -7612,6 +9524,8 @@ class ControlInterface:
             r_int = int(r_str)
             if r_int < row: new_layer_screens[r_str] = screen
             elif r_int > row: new_layer_screens[str(r_int-1)] = screen
+        self.layer_extra_screens = {(k if int(k) < row else str(int(k) - 1)): v
+                                    for k, v in self.layer_extra_screens.items() if int(k) != row}
 
         self.grid_cells = new_cells
         self.cell_positions = new_positions
@@ -7802,6 +9716,22 @@ class ControlInterface:
         self._set_dirty_flag()
 
 
+    def _resume_after_sign_in(self):
+        """Started at sign-in: run the show's Presentation Mode if it has it on
+        and the machine setting allows (Preferences › Startup). The last show,
+        its output and its live cue are already back, as at every start."""
+        if not self.started_at_sign_in:
+            return False
+        show = os.path.basename(self.current_project_path) if self.current_project_path else "an untitled show"
+        if not (self.autostart_presentation and self.presentation_mode_var.get()):
+            log.info(f"Started at sign-in with {show}; Presentation Mode is not started "
+                     f"(show: {'on' if self.presentation_mode_var.get() else 'off'}, "
+                     f"Preferences: {'on' if self.autostart_presentation else 'off'})")
+            return False
+        log.info(f"Started at sign-in: running Presentation Mode of {show}")
+        self._start_presentation()
+        return True
+
     def _start_presentation(self):
         if self.presentation_active: return
         log.info("Starting presentation...")
@@ -7883,7 +9813,7 @@ class ControlInterface:
     # output by itself. Undoing is an edit like any other: with blind editing
     # the live cue's changes wait for Update Output; nothing is re-cut.
     _UNDO_KEYS = ('grid_cells', 'cell_positions', 'cue_names', 'layer_names', 'cue_settings', 'layer_screens',
-                  'project_media_paths', 'go_at_end', 'schedule')
+                  'layer_extra_screens', 'project_media_paths', 'go_at_end', 'schedule')
 
     def _undo_snapshot(self):
         st = {k: copy.deepcopy(getattr(self, k, None)) for k in self._UNDO_KEYS}
@@ -8063,6 +9993,8 @@ class ControlInterface:
             self._add_to_recent(path)
             self._save_config()
             log.info(f"Successfully opened project: {path}")
+            self._plugin_emit('show_opened', path=path)
+            self._backup_hash = backup_mod.show_hash(path)
             self._warm_effects()
             if self._ui_ready:
                 self.root.after(self.GC_FREEZE_DELAY_MS, lambda: self._freeze_gc("opening the show"))
@@ -8071,6 +10003,9 @@ class ControlInterface:
 
         except Exception:
             log.exception(f"Could not open or parse project file: {path}")
+            if initial_load and self.started_at_sign_in:
+                self._new_project(initial_load=True)       # nobody to press OK: start empty, it is logged
+                return
             messagebox.showerror("Error Opening Project", f"Could not open or parse project file.")
             return
 
@@ -8090,10 +10025,11 @@ class ControlInterface:
         if schema_info['newer']:
             log.warning(f"Show saved by a newer VisualDeck (schema {schema_info['from']} > "
                         f"{project_schema.CURRENT}); unknown settings are kept but not used")
-            self.root.after(300, lambda: messagebox.showwarning(
-                "Newer show file", "This show was saved by a newer version of VisualDeck. It has been opened as "
-                "far as this version understands it; settings it does not know are kept when you save.",
-                parent=self.root))
+            if not (self.started_at_sign_in and not self._ui_ready):
+                self.root.after(300, lambda: messagebox.showwarning(
+                    "Newer show file", "This show was saved by a newer version of VisualDeck. It has been opened as "
+                    "far as this version understands it; settings it does not know are kept when you save.",
+                    parent=self.root))
         self.cue_settings = data.get('cue_settings', {})
         self.go_at_end = data.get('go_at_end') if data.get('go_at_end') in project_schema.GO_AT_END else 'wrap'
         self.schedule = scheduler.clean(data.get('schedule'))
@@ -8125,6 +10061,23 @@ class ControlInterface:
         # Load project media list
         self.project_media_paths = data.get('project_media', [])
 
+        # Text pictures first (drawn again where missing), so they are not reported as missing media
+        tp = data.get('tempo') if isinstance(data.get('tempo'), dict) else {}
+        if self.tempo_source == 'tap' and tempo_mod.clamp_bpm(tp.get('bpm')) is not None:
+            self.tempo.set_bpm(tp['bpm'])
+        self.launch_quantize = tp.get('launch') if tp.get('launch') in tempo_mod.QUANTA else 'now'
+        self.clip_mode, self._clips, self._clip_at = tp.get('clip_mode') is True, {}, 0.0
+        if getattr(self, 'clip_mode_var', None) is not None:
+            self.clip_mode_var.set(self.clip_mode)
+        if getattr(self, 'launch_var', None) is not None:
+            self.launch_var.set(self.launch_quantize)
+        pd = data.get('plugin_data') if isinstance(data.get('plugin_data'), dict) else {}
+        self.plugin_data = {str(k): v for k, v in pd.items()}
+        ap = data.get('anim_presets') if isinstance(data.get('anim_presets'), dict) else {}
+        self.anim_presets = {str(k)[:40]: a for k, a in ((k, animation.clean(v)) for k, v in ap.items()) if a}
+        tm = data.get('text_media') if isinstance(data.get('text_media'), dict) else {}
+        self.text_media = {str(p): text_media.clean(sp) for p, sp in tm.items() if isinstance(sp, dict)}
+        self._restore_text_media()
         # Load media cells
         self.grid_cells = {}
         self.cell_positions = {}
@@ -8159,6 +10112,7 @@ class ControlInterface:
         self.output_span = span_mod.clean(outputs.get('span'))     # before the mode: "Span" needs it
         self.screen_var.set(outputs.get('mode', self.NONE))
         self.layer_screens = outputs.get('layer_screens', {})
+        self.layer_extra_screens = project_schema.clean_extra_screens(outputs.get('layer_extra_screens'))
         warps = outputs.get('warps') if isinstance(outputs.get('warps'), dict) else {}
         self.output_warps = {str(k): [list(p) for p in c] for k, c in warps.items()
                              if output_warp.clean(c) is not None}
@@ -8170,11 +10124,19 @@ class ControlInterface:
                               if mesh_warp.clean(m) is not None}
         effects = outputs.get('effects') if isinstance(outputs.get('effects'), dict) else {}
         self.output_effects = {str(k): isf.stack(e) for k, e in effects.items() if isf.stack(e)}
+        masks = outputs.get('masks') if isinstance(outputs.get('masks'), dict) else {}
+        self.output_masks = {str(k): output_mask.clean(m) for k, m in masks.items() if output_mask.clean(m)}
+        surfs = outputs.get('surfaces') if isinstance(outputs.get('surfaces'), dict) else {}
+        self.output_surfaces = {str(k): output_surfaces.clean(v) for k, v in surfs.items()
+                                if output_surfaces.clean(v)}
 
         # Load transition and presentation settings
         trans = data.get('transitions', {})
-        self.transition_var.set(trans.get('type', 'Fade'))
+        self.transition_var.set(trans.get('type', 'Fade') if trans.get('type', 'Fade') in
+                                project_schema.TRANSITION_TYPES else 'Fade')
         self.transition_timing_var.set(trans.get('duration', '1.0'))
+        style = transitions.clean_style('Image Wipe', trans)      # every option kept, whatever the type
+        self.transition_options = {k: v for k, v in style.items() if k != 'kind' and v is not None}
 
         pres = data.get('presentation', {})
         self.presentation_mode_var.set(pres.get('enabled', False))
@@ -8192,7 +10154,11 @@ class ControlInterface:
         for r in range(self.ROWS):
             for c in range(self.COLS):
                 self._update_cell_preview(r, c)
-        self._select_column(active_col)
+        self._opening_show = True                   # showing the saved live cue does not start it
+        try:
+            self._select_column(active_col)
+        finally:
+            self._opening_show = False
         self._undo_reset()           # relinked paths are part of the opened show, not an undoable edit
         if auto_relinked:
             # The file on disk still has the old paths until the show is saved.
@@ -8502,20 +10468,44 @@ class ControlInterface:
         positions = [self.cell_positions.get(k) or {} for k in cells]
         n_fx = sum(len(isf.layer_stack(p)) for p in positions)
         n_fx += sum(len(isf.stack(e)) for e in (self.output_effects or {}).values())
+        stacks = [isf.layer_stack(p) for p in positions] + [isf.stack(e) for e in (self.output_effects or {}).values()]
+        n_sound = sum(1 for st in stacks for fx in st if modulation.uses_sound([fx]))
+        n_gen_off = 0 if generator_ui.plugin_running() else len(
+            {self.grid_cells[k] for k in cells if generators.is_generator(self.grid_cells[k])})
         where = os.path.dirname(self.current_project_path) if self.current_project_path else self.CONFIG_DIR
         try:
             free = _sh.disk_usage(where if os.path.isdir(where) else os.path.expanduser('~')).free
         except OSError:
             free = None
         return {'output': out, 'output_size': size, 'render_mode': getattr(self, 'render_mode', None),
-                'cues': len({c for _r, c in cells}), 'effects': n_fx,
+                'cues': len({c for _r, c in cells}), 'effects': n_fx, 'sound_effects': n_sound,
+                'generators_off': n_gen_off,
                 'blends': sum(1 for p in positions if str(p.get('blend', 'normal')) != 'normal'),
                 'dirty': bool(self.project_is_dirty), 'path': self.current_project_path,
                 'locked': bool(getattr(self, 'edit_locked', False)),
                 'test_pattern': getattr(self, '_test_pattern', None) is not None, 'disk_free': free,
                 'presentation': bool(self.presentation_mode_var.get()) if getattr(
                     self, 'presentation_mode_var', None) is not None else False,
-                'schedule': (self._schedule_text() or '') if (self.schedule or {}).get('enabled') else ''}
+                'schedule': (self._schedule_text() or '') if (self.schedule or {}).get('enabled') else '',
+                'missing_transition_images': [os.path.basename(p) for p in self._transition_images()
+                                              if not os.path.isfile(p)],
+                'missing_mask_images': [f"display {k}: {os.path.basename(m['image'])}"
+                                        for k, m in sorted(self.output_masks.items())
+                                        if output_mask.picture(m['image']) is None]}
+
+    def _transition_images(self):
+        """The Image Wipe pictures the show uses (its default's and its cues')."""
+        out = []
+        default_used = self.transition_var.get() == 'Image Wipe'
+        for cs in self.cue_settings.values():
+            if cs.get('transition') == 'Image Wipe':
+                if cs.get('transition_image'):
+                    out.append(cs['transition_image'])
+                else:
+                    default_used = True                  # the show's picture
+        if default_used and (self.transition_options or {}).get('image'):
+            out.insert(0, self.transition_options['image'])
+        return list(dict.fromkeys(out))
 
     def _preshow_rows(self):
         import preshow
@@ -8604,10 +10594,17 @@ class ControlInterface:
         snap['web'] = self._web_remote_status()
         snap['midi'] = self._midi_status()
         snap['ltc'] = self._ltc_status()
+        snap['sound'] = self._sound_status()
+        snap['midi_grid'] = self._midi_grid_status()
         snap['process'] = self._process_status()
         snap['audio'] = self._audio_status()
         snap['dmx'] = self._dmx_status()
         snap['schedule'] = self._schedule_text() or "off"
+        snap['plugins'] = self._plugins_status()
+        snap['video_out'] = self._video_outputs.status()
+        snap['backup'] = {'role': self.backup_role, 'line': self._backup_status(), 'lost': self._backup_lost}
+        fl = getattr(self.re, 'frame_lock_state', None) if self.re else None
+        snap['frame_lock'] = list(fl) if (fl and self.frame_lock) else None
         snap['displays'] = {'count': len(self.re.monitors) if self.re else 0,
                             'changed': getattr(self, '_display_change', None)}
         sv = getattr(self, 'screen_var', None)
@@ -8623,6 +10620,7 @@ class ControlInterface:
             self.fps_label.config(text="Output: starting…", fg=self.HEALTH_COLORS['none'])
             return
         level, reasons = health.assess(snap)
+        self._health_brief = {'level': level, 'reasons': list(reasons)}      # PluginApp.health()
         out = snap.get('output') or {}
         errs = sum((snap.get('errors_recent') or {}).values())
         rps = out.get('renders_per_s', 0) or 0
@@ -8645,7 +10643,8 @@ class ControlInterface:
             log_dir = logging_setup.log_dir()
         except Exception:  # noqa: BLE001
             env, log_dir = {}, None
-        return {'visualdeck': SPLASH_VERSION_TEXT, 'status': level, 'reasons': reasons,
+        return {'visualdeck': SPLASH_VERSION_TEXT, 'edition': self.license_status.summary(),
+                'status': level, 'reasons': reasons,
                 'show': self.current_project_path, 'snapshot': snap, 'environment': env, 'log_dir': log_dir}
 
     @staticmethod
@@ -8681,6 +10680,8 @@ class ControlInterface:
         dec = ('HW ' + str(d.get('hw_requested'))) if hw else ('SW' if hw is False else '?')
         if hw is False and d.get('hw_requested') not in (None, 'auto', 'none'):
             dec = f"SW (asked {d['hw_requested']})"
+        if d.get('hap_gpu'):
+            dec = 'HAP to GPU'
         m = d.get('media') or {}
         if m.get('codec'):
             size = m.get('size') or []
@@ -8834,6 +10835,10 @@ class ControlInterface:
             "Audio      " + self._audio_text(snap.get('audio') or {}).replace("Audio ", "", 1),
             "DMX        " + self._dmx_text(snap.get('dmx') or {}),
             "Schedule   " + str(snap.get('schedule', 'off')),
+            "Plugins    " + ((snap.get('plugins') or {}).get('line') or "none"),
+            "Video out  " + (video_outputs.VideoOutputs.health_line(snap.get('video_out')) or "none"),
+            "Backup     " + ((snap.get('backup') or {}).get('line') or "off"),
+            "Frame lock " + ((snap.get('frame_lock') or ("off", "off (Preferences \u203a Rendering)"))[1]),
             "Displays   " + self._displays_text(snap.get('displays') or {}),
             f"Engine     {snap.get('engine')}   GPU: {gl.get('renderer', 'n/a')}   ({gl.get('vendor', '')} "
             f"{gl.get('version', '')})".rstrip(),
@@ -9245,6 +11250,8 @@ class ControlInterface:
         self.project_is_dirty = False
         self._update_title()
         log.info(f"Project saved to {path}")
+        self._plugin_emit('show_saved', path=path)
+        self._backup_hash = backup_mod.show_hash(path)
         self._discard_autosave(path)
         if previous != path:
             self._discard_autosave(previous)      # e.g. an untitled show saved for the first time
@@ -9327,6 +11334,12 @@ class ControlInterface:
         p, data, t = found
         when = time.strftime('%Y-%m-%d %H:%M', time.localtime(t))
         what = f"“{os.path.basename(show_path)}”" if show_path else "an untitled show"
+        if self.started_at_sign_in and not self._ui_ready:
+            # Nobody may be there to answer: run the show as saved and keep the
+            # autosave, so opening the show again later still offers it.
+            log.warning(f"Started at sign-in: {what} was opened as saved; its unsaved changes (autosaved "
+                        f"{when}, {p}) are offered the next time you open it")
+            return False
         if not messagebox.askyesno(
                 "Recover unsaved changes?",
                 f"VisualDeck found changes to {what} that were not saved (autosaved {when}). VisualDeck probably "
@@ -9365,6 +11378,18 @@ class ControlInterface:
         # Portable hints for relinking on another machine; ignored by older versions.
         data['media_info'] = self._media_info_for_save(path)
         data['outputs'] = {'mode': self.screen_var.get(), 'layer_screens': self.layer_screens}
+        if self.layer_extra_screens:
+            data['outputs']['layer_extra_screens'] = self.layer_extra_screens
+        if self.anim_presets:
+            data['anim_presets'] = self.anim_presets
+        if self.plugin_data:
+            data['plugin_data'] = copy.deepcopy(self.plugin_data)
+        data['tempo'] = {'bpm': round(self.tempo.bpm, 3), 'launch': self.launch_quantize}
+        if self.clip_mode:
+            data['tempo']['clip_mode'] = True
+        if self.text_media:
+            data['text_media'] = {p: sp for p, sp in self.text_media.items() if p in self.project_media_paths
+                                  or any(v == p for v in self.grid_cells.values())}
         if self.output_warps:
             data['outputs']['warps'] = self.output_warps
         if self.output_blends:
@@ -9373,9 +11398,14 @@ class ControlInterface:
             data['outputs']['meshes'] = self.output_meshes
         if self.output_effects:
             data['outputs']['effects'] = self.output_effects
+        if self.output_masks:
+            data['outputs']['masks'] = self.output_masks
+        if self.output_surfaces:
+            data['outputs']['surfaces'] = self.output_surfaces
         if self.output_span:
             data['outputs']['span'] = self.output_span
-        data['transitions'] = {'type': self.transition_var.get(), 'duration': self.transition_timing_var.get()}
+        data['transitions'] = {'type': self.transition_var.get(), 'duration': self.transition_timing_var.get(),
+                               **(self.transition_options or {})}
         data['presentation'] = {
             'enabled': self.presentation_mode_var.get(),
             'duration': self.presentation_timing_var.get(),
@@ -9411,6 +11441,8 @@ class ControlInterface:
                 if self.current_project_path else "Untitled Show")
         folder = show_collect.unique_folder(parent, name)
         media = [p for p in self._all_media_paths() if not live_source.is_live(p)]   # live sources stay as they are
+        media += [p for p in self._transition_images() + [m['image'] for m in self.output_masks.values()]
+                  if os.path.isfile(p) and p not in media]
         mapping = show_collect.plan(media, os.path.join(folder, 'media'))
         fx_files = isf.custom_files(self._effect_names())
         effects = show_collect.effect_plan(fx_files.values(), os.path.join(folder, 'effects'))
@@ -9504,8 +11536,35 @@ class ControlInterface:
                     self.render_mode = config.get('render_mode', 'cpu')
                     self.hw_accel = config.get('hw_accel', 'auto')
                     self.use_pbo = config.get('use_pbo', True)
-                    self.use_vsync = config.get('use_vsync', False)
+                    self.use_vsync = bool(config.get('use_vsync', False))
+                    if config.get('defaults_version', 1) == 2 and self.use_vsync:
+                        # 1.1-rc1 turned VSync on for every machine (defaults 2), not a choice made here.
+                        self.use_vsync = False
+                        log.info("VSync is off by default again (as in 1.0: steadier frame timing); "
+                                 "turn it on in Preferences › Rendering if the output tears")
                     self.force_multithread = config.get('force_multithread', True)
+                    self.autostart_presentation = bool(config.get('autostart_presentation', True))
+                    src = config.get('tempo_source', 'tap')
+                    self.tempo_source = src if src in tempo_mod.SOURCES else 'tap'
+                    try:
+                        cport = int(config.get('carabiner_port', tempo_mod.CARABINER_PORT))
+                        self.carabiner_port = cport if 1 <= cport <= 65535 else tempo_mod.CARABINER_PORT
+                    except (TypeError, ValueError):
+                        self.carabiner_port = tempo_mod.CARABINER_PORT
+                    self.frame_lock = bool(config.get('frame_lock', False))
+                    role = config.get('backup_role', 'off')
+                    self.backup_role = role if role in ('off', 'main', 'backup') else 'off'
+                    self.backup_peer = str(config.get('backup_peer') or '')[:200]
+                    try:
+                        self.backup_port = int(config.get('backup_port', backup_mod.PORT))
+                    except (TypeError, ValueError):
+                        self.backup_port = backup_mod.PORT
+                    pd = config.get('plugins_disabled')
+                    self.plugins_disabled = sorted(str(x) for x in pd) if isinstance(pd, list) else []
+                    self.video_outputs_cfg = video_outputs.clean(config.get('video_outputs'))
+                    ps = config.get('plugin_settings')
+                    self.plugin_settings = {str(k): dict(v) for k, v in ps.items() if isinstance(v, dict)} \
+                        if isinstance(ps, dict) else {}
                     mode = config.get('live_edit_mode', 'blind')
                     self.live_edit_mode = mode if mode in ('blind', 'live') else 'blind'
                     self.osc_enabled = bool(config.get('osc_enabled', False))
@@ -9536,6 +11595,9 @@ class ControlInterface:
                     self.ltc_device = str(config.get('ltc_device') or '')
                     ch = config.get('ltc_channel', 'Left')
                     self.ltc_channel = ch if ch in ltc.CHANNELS else 'Left'
+                    dev = config.get('sound_device', '')
+                    self.sound_device = dev if isinstance(dev, str) else ''
+                    self.midi_grid = midi_grid.clean(config.get('midi_grid'))
                     dev = config.get('audio_device', '')
                     self.audio_device = dev if isinstance(dev, str) else ''
                     try:
@@ -9573,8 +11635,19 @@ class ControlInterface:
             'hw_accel': self.hw_accel,
             'use_pbo': self.use_pbo,
             'use_vsync': self.use_vsync,
+            'defaults_version': DEFAULTS_VERSION,
             'force_multithread': self.force_multithread,
             'live_edit_mode': self.live_edit_mode,
+            'autostart_presentation': self.autostart_presentation,
+            'tempo_source': self.tempo_source,
+            'carabiner_port': self.carabiner_port,
+            'frame_lock': self.frame_lock,
+            'backup_role': self.backup_role,
+            'backup_peer': self.backup_peer,
+            'backup_port': self.backup_port,
+            'plugins_disabled': self.plugins_disabled,
+            'plugin_settings': self.plugin_settings,
+            'video_outputs': self.video_outputs_cfg,
             'osc_enabled': self.osc_enabled,
             'osc_port': self.osc_port,
             'osc_network': self.osc_network,
@@ -9592,6 +11665,8 @@ class ControlInterface:
             'ltc_enabled': self.ltc_enabled,
             'ltc_device': self.ltc_device,
             'ltc_channel': self.ltc_channel,
+            'sound_device': self.sound_device,
+            'midi_grid': self.midi_grid,
             'audio_device': self.audio_device,
             'audio_delay_ms': self.audio_delay_ms,
             'dmx_enabled': self.dmx_enabled,

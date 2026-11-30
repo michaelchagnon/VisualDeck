@@ -31,7 +31,11 @@ def checks(snap, show):
            'cues': cues with media, 'effects': effects used in the show (layers and displays),
            'blends': layers with Add/Multiply/Screen, 'dirty': bool, 'path': show file or None,
            'locked': bool, 'test_pattern': bool, 'disk_free': bytes or None,
-           'presentation': bool, 'schedule': text or ''}."""
+           'presentation': bool, 'schedule': text or '',
+           'missing_transition_images': [file names] (Image Wipe pictures that cannot be read),
+           'missing_mask_images': ["display n: file name"] (mask pictures that cannot be read),
+           'sound_effects': effects with an input that follows the sound (modulation.py),
+           'generators_off': generators the cues use while the Generators plugin is off}."""
     rows = []
     add = lambda level, title, detail="": rows.append((level, title, detail))  # noqa: E731
     out = show.get("output")
@@ -70,6 +74,17 @@ def checks(snap, show):
             which + "File › Relink Missing Media… (Ctrl+Shift+R).")
     else:
         add(OK, "All media files found", f"{show.get('cues', 0)} cues with media")
+    gone = show.get("missing_transition_images") or []
+    if gone:
+        add(WARN, f"Image Wipe picture{'s' if len(gone) != 1 else ''} missing",
+            ", ".join(gone[:MAX_NAMES]) + (f" and {len(gone) - MAX_NAMES} more" if len(gone) > MAX_NAMES else "")
+            + ": those transitions are drawn as a fade. Choose the picture again (Transition Options… or Cue "
+            "Settings).")
+    gone = show.get("missing_mask_images") or []
+    if gone:
+        add(WARN, f"Mask picture{'s' if len(gone) != 1 else ''} missing",
+            "; ".join(gone[:MAX_NAMES]) + (f" and {len(gone) - MAX_NAMES} more" if len(gone) > MAX_NAMES else "")
+            + ": those displays are not masked. Window › Corner Pin, Mesh and Edge Blend… › Mask picture.")
     for d in snap.get("decoders") or []:
         st = d.get("state")
         if st in ("retrying", "error", "no video"):
@@ -86,7 +101,7 @@ def checks(snap, show):
     if show.get("blends") and mode != "opengl":
         add(WARN, "Blend modes drawn as Normal", "Add, Multiply and Screen need Performance Mode.")
     for key, label in (("remote", "OSC"), ("web", "Browser remote"), ("midi", "MIDI"),
-                       ("dmx", "DMX"), ("ltc", "LTC")):
+                       ("dmx", "DMX"), ("ltc", "LTC"), ("sound", "Sound input")):
         r = snap.get(key) or {}
         if not r.get("enabled"):
             continue
@@ -94,6 +109,22 @@ def checks(snap, show):
             add(OK, f"{label} listening", str(r.get("address") or r.get("port") or ""))
         else:
             add(FAIL, f"{label} is on but not listening", str(r.get("error", "?"))[:160])
+    g = snap.get("midi_grid") or {}
+    if g.get("enabled"):
+        if g.get("listening"):
+            add(OK, "MIDI grid lights on", str(g.get("port") or ""))
+        else:
+            add(WARN, "MIDI grid lights off", str(g.get("error", "?"))[:160]
+                + " (Window \u203a MIDI Grid\u2026; the pads still work through the MIDI input)")
+    n_gen = show.get("generators_off") or 0
+    if n_gen:
+        add(WARN, f"{n_gen} generator{'s' if n_gen != 1 else ''} not drawn",
+            "The Generators plugin is off: turn it on in Window › Plugins and restart VisualDeck.")
+    n_sound = show.get("sound_effects") or 0
+    if n_sound and not (snap.get("sound") or {}).get("enabled"):
+        add(WARN, f"{n_sound} effect{'s' if n_sound != 1 else ''} follow{'' if n_sound != 1 else 's'} the sound, "
+                  "but no sound comes in",
+            "They rest where their sliders are. Choose the audio input in Preferences › Tempo › Sound for effects.")
     a = snap.get("audio") or {}
     if a.get("enabled"):
         if a.get("running", True) and not a.get("error"):

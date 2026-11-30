@@ -29,6 +29,11 @@ MODULES = (
     "playback_copy", "preshow", "preview_compose", "project_io", "project_schema", "remote_control",
     "render_engine", "ring_buffer", "scheduler", "sdl_audio_safe", "shortcuts", "show_collect", "soak", "span",
     "test_patterns", "timecode", "ui_theme", "undo", "web_remote", "benchmark", "keep_awake", "ffmpeg_license",
+    # 1.1
+    "animation", "animation_ui", "autostart", "backup", "ed25519", "edition", "effect_presets", "frame_lock",
+    "generator_ui", "generators", "hap", "license_keys", "midi_grid", "midi_grid_ui", "modulation", "output_mask",
+    "output_surfaces", "plugin_ui", "plugins", "sound_input", "tempo", "text_media", "text_ui", "transitions",
+    "version", "video_outputs",
 )
 
 
@@ -104,11 +109,15 @@ def _assets():
 
 def _tk():
     import tkinter as tk
+    from PIL import Image, ImageTk
     r = tk.Tk()
     r.withdraw()
     v = r.tk.call("info", "patchlevel")
+    # Pillow's pictures in Tk (thumbnails, the theme's check boxes): needs PIL._tkinter_finder in a build
+    photo = ImageTk.PhotoImage(Image.new("RGBA", (4, 4), (255, 0, 0, 255)), master=r)
+    size = (photo.width(), photo.height())
     r.destroy()
-    return f"Tk {v}"
+    return f"Tk {v}, Pillow pictures {size[0]}x{size[1]}"
 
 
 def _sound():
@@ -126,8 +135,15 @@ def _sound():
 def _midi_osc():
     import rtmidi
     import pythonosc  # noqa: F401
-    ports = rtmidi.MidiIn().get_ports()
-    return f"python-rtmidi {getattr(rtmidi, '__version__', '?')}, {len(ports)} MIDI input(s); python-osc ok"
+    ver = getattr(rtmidi, '__version__', '?')
+    try:
+        ports = rtmidi.MidiIn().get_ports()
+    except Exception as e:  # noqa: BLE001
+        if sys.platform.startswith("linux") and "ALSA sequencer" in str(e):
+            # The library is there; this computer has no MIDI system (no /dev/snd/seq, e.g. a container).
+            return f"python-rtmidi {ver}; no ALSA MIDI system on this computer; python-osc ok"
+        raise
+    return f"python-rtmidi {ver}, {len(ports)} MIDI input(s); python-osc ok"
 
 
 def _opengl():
@@ -141,6 +157,8 @@ def _opengl():
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+        if sys.platform == "darwin":          # macOS gives core profiles only as forward-compatible
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_FLAGS, pygame.GL_CONTEXT_FORWARD_COMPATIBLE_FLAG)
         pygame.display.set_mode((64, 64), pygame.OPENGL | pygame.DOUBLEBUF | pygame.HIDDEN)
         from OpenGL.GL import GL_FRAGMENT_SHADER, GL_VERTEX_SHADER, shaders
         shaders.compileProgram(shaders.compileShader(rem.VERTEX_SHADER, GL_VERTEX_SHADER),
